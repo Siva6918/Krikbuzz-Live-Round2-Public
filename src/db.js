@@ -1,0 +1,237 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function initDb(dbPath) {
+  const resolvedPath = dbPath || process.env.DB_PATH || path.join(process.cwd(), 'data', 'krikbuzz.db');
+  if (resolvedPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+  }
+
+  const db = new DatabaseSync(resolvedPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('fan', 'admin')) DEFAULT 'fan',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS matches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      team_a TEXT NOT NULL,
+      team_b TEXT NOT NULL,
+      team_a_short TEXT NOT NULL,
+      team_b_short TEXT NOT NULL,
+      venue TEXT NOT NULL,
+      format TEXT NOT NULL DEFAULT 'T20',
+      max_overs INTEGER NOT NULL DEFAULT 20,
+      status TEXT NOT NULL CHECK (status IN ('upcoming', 'live', 'completed')) DEFAULT 'live',
+      innings INTEGER NOT NULL DEFAULT 1,
+      batting_team TEXT NOT NULL,
+      bowling_team TEXT NOT NULL,
+      runs INTEGER NOT NULL DEFAULT 0,
+      wickets INTEGER NOT NULL DEFAULT 0,
+      legal_balls INTEGER NOT NULL DEFAULT 0,
+      current_over INTEGER NOT NULL DEFAULT 1,
+      innings1_runs INTEGER,
+      innings1_wickets INTEGER,
+      innings1_legal_balls INTEGER,
+      target INTEGER,
+      result_text TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS balls (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL,
+      innings INTEGER NOT NULL,
+      over_num INTEGER NOT NULL,
+      ball_in_over INTEGER NOT NULL,
+      batsman TEXT NOT NULL,
+      bowler TEXT NOT NULL,
+      runs INTEGER NOT NULL,
+      batsman_runs INTEGER NOT NULL,
+      extras INTEGER NOT NULL DEFAULT 0,
+      extra_type TEXT,
+      is_legal INTEGER NOT NULL DEFAULT 1,
+      is_wicket INTEGER NOT NULL DEFAULT 0,
+      wicket_type TEXT,
+      dismissed_batsman TEXT,
+      commentary TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(match_id, seq)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_balls_match_seq ON balls(match_id, seq);
+
+    CREATE TABLE IF NOT EXISTS predictions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      innings INTEGER NOT NULL,
+      over_num INTEGER NOT NULL,
+      bucket TEXT NOT NULL CHECK (bucket IN ('0-5', '6-10', '11+')),
+      points INTEGER,
+      actual_runs INTEGER,
+      actual_bucket TEXT,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'scored')) DEFAULT 'pending',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(match_id, user_id, innings, over_num)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);
+
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_name TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_match ON chat_messages(match_id, id);
+  `);
+
+  seedDatabase(db);
+  return db;
+}
+
+function seedDatabase(db) {
+  const userCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
+  if (userCount === 0) {
+    const insertUser = db.prepare(
+      'INSERT INTO users (email, password_hash, name, role) VALUES (?, ?, ?, ?)'
+    );
+    const isProd = process.env.NODE_ENV === 'production';
+    const allowDemoAdmin = !isProd || process.env.ALLOW_DEMO_ADMIN === 'true';
+    const allowDemoFans = !isProd || process.env.SEED_DEMO_FANS === 'true';
+
+    const adminPassword = process.env.ADMIN_SEED_PASSWORD || (allowDemoAdmin ? 'admin123' : null);
+    const adminEmail = process.env.ADMIN_EMAIL || 'admin@krikbuzz.live';
+    if (adminPassword) {
+      insertUser.run(adminEmail, hashPassword(adminPassword), 'Match Referee (Admin)', 'admin');
+    }
+
+    if (allowDemoFans) {
+      insertUser.run('fan@krikbuzz.live', hashPassword('fan123'), 'Aarav Sharma', 'fan');
+      insertUser.run('priya@krikbuzz.live', hashPassword('priya123'), 'Priya Nair', 'fan');
+      insertUser.run('rohan@krikbuzz.live', hashPassword('rohan123'), 'Rohan Verma', 'fan');
+    }
+  }
+
+  const matchCount = db.prepare('SELECT COUNT(*) AS cnt FROM matches').get().cnt;
+  if (matchCount === 0) {
+    const insertMatch = db.prepare(`
+      INSERT INTO matches (
+        title, team_a, team_b, team_a_short, team_b_short, venue, format,
+        max_overs, status, innings, batting_team, bowling_team,
+        runs, wickets, legal_balls, current_over
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    // Match 1: Live T20 with 1 completed over (6 balls) so scoreboard & Ask the Match have immediate data
+    const m1 = insertMatch.run(
+      'Royal Strikers vs Coastal Titans — Match 12',
+      'Royal Strikers',
+      'Coastal Titans',
+      'RST',
+      'CTI',
+      'M. Chinnaswamy Stadium, Bengaluru',
+      'T20',
+      20,
+      'live',
+      1,
+      'Royal Strikers',
+      'Coastal Titans',
+      9,
+      0,
+      6,
+      2
+    );
+    const match1Id = Number(m1.lastInsertRowid);
+
+    const seedBalls = [
+      { seq: 1, over: 1, ball: 1, bat: 'V. Kohli', bowl: 'J. Bumrah', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.1: J. Bumrah to V. Kohli, 1 run — tucked neatly off the pads to deep square leg.' },
+      { seq: 2, over: 1, ball: 2, bat: 'R. Sharma', bowl: 'J. Bumrah', runs: 0, bRuns: 0, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.2: J. Bumrah to R. Sharma, no run — sharp seam movement, defended solidly back down the pitch.' },
+      { seq: 3, over: 1, ball: 3, bat: 'R. Sharma', bowl: 'J. Bumrah', runs: 4, bRuns: 4, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.3: J. Bumrah to R. Sharma, FOUR — crisp pull shot through mid-wicket, races to the fence!' },
+      { seq: 4, over: 1, ball: 4, bat: 'R. Sharma', bowl: 'J. Bumrah', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.4: J. Bumrah to R. Sharma, 1 run — guided down to third man for a quick single.' },
+      { seq: 5, over: 1, ball: 5, bat: 'V. Kohli', bowl: 'J. Bumrah', runs: 2, bRuns: 2, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.5: J. Bumrah to V. Kohli, 2 runs — punched into the gap at cover, good running between the wickets.' },
+      { seq: 6, over: 1, ball: 6, bat: 'V. Kohli', bowl: 'J. Bumrah', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.6: J. Bumrah to V. Kohli, 1 run — pushed to long-on to keep the strike for the next over.' },
+    ];
+
+    const insertBall = db.prepare(`
+      INSERT INTO balls (
+        match_id, seq, innings, over_num, ball_in_over, batsman, bowler,
+        runs, batsman_runs, extras, extra_type, is_legal, is_wicket, wicket_type,
+        dismissed_batsman, commentary
+      ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+    `);
+
+    for (const b of seedBalls) {
+      insertBall.run(
+        match1Id, b.seq, b.over, b.ball, b.bat, b.bowl,
+        b.runs, b.bRuns, b.extras, b.extraType, b.legal, b.wkt, b.wktType, b.comm
+      );
+    }
+
+    // Seed a scored prediction for Over 1 so leaderboard has initial entries
+    const fanUser = db.prepare("SELECT id FROM users WHERE email = 'fan@krikbuzz.live'").get();
+    const priyaUser = db.prepare("SELECT id FROM users WHERE email = 'priya@krikbuzz.live'").get();
+    if (fanUser && priyaUser) {
+      const insertPred = db.prepare(`
+        INSERT INTO predictions (match_id, user_id, innings, over_num, bucket, points, actual_runs, actual_bucket, status)
+        VALUES (?, ?, 1, 1, ?, ?, 9, '6-10', 'scored')
+      `);
+      insertPred.run(match1Id, fanUser.id, '6-10', 10);
+      insertPred.run(match1Id, priyaUser.id, '0-5', 3);
+
+      const insertChat = db.prepare(`
+        INSERT INTO chat_messages (match_id, user_id, user_name, text)
+        VALUES (?, ?, ?, ?)
+      `);
+      insertChat.run(match1Id, fanUser.id, 'Aarav Sharma', 'Great start by Royal Strikers in the powerplay!');
+      insertChat.run(match1Id, priyaUser.id, 'Priya Nair', 'Bumrah bowling tight lines, Over 2 will be crucial.');
+    }
+
+    // Match 2: Second live/ready T20 match
+    insertMatch.run(
+      'Northern Knights vs Deccan Chargers — Match 13',
+      'Northern Knights',
+      'Deccan Chargers',
+      'NKN',
+      'DCH',
+      'Wankhede Stadium, Mumbai',
+      'T20',
+      20,
+      'live',
+      1,
+      'Northern Knights',
+      'Deccan Chargers',
+      0,
+      0,
+      0,
+      1
+    );
+  }
+}
+
+module.exports = {
+  initDb,
+  hashPassword,
+};

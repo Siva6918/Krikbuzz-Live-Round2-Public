@@ -1,0 +1,15 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "description": "Krikbuzz Live - Real-time Cricket Match Centre",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": ["cricket", "realtime", "websocket", "sqlite"],
+  "license": "MIT"
+}

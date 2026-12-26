@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+.env.*
+*.env
+
+# SQLite databases & WAL files
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# Dependencies & OS files
+node_modules/
+.DS_Store
+Thumbs.db
