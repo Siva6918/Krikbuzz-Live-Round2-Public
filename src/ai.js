@@ -1,26 +1,37 @@
 const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
 const DEFAULT_AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 8000;
 const DEFAULT_AI_HOURLY_QUOTA = Number(process.env.AI_HOURLY_QUOTA) || 200;
+const DEFAULT_AI_DAILY_QUOTA = Number(process.env.AI_DAILY_QUOTA) || 1000;
 
 let lastDiagnostic = null;
 const aiCallTimestamps = [];
+const aiDailyTimestamps = [];
 
 function checkAndConsumeAiQuota(options = {}) {
-  const limit = Number(options.hourlyQuota ?? DEFAULT_AI_HOURLY_QUOTA);
-  if (!Number.isFinite(limit) || limit <= 0) return false;
+  const hourlyLimit = Number(options.hourlyQuota ?? DEFAULT_AI_HOURLY_QUOTA);
+  const dailyLimit = Number(options.dailyQuota ?? DEFAULT_AI_DAILY_QUOTA);
+  if (!Number.isFinite(hourlyLimit) || hourlyLimit <= 0) return false;
+  if (!Number.isFinite(dailyLimit) || dailyLimit <= 0) return false;
   const now = Date.now();
   while (aiCallTimestamps.length > 0 && now - aiCallTimestamps[0] >= 3_600_000) {
     aiCallTimestamps.shift();
   }
-  if (aiCallTimestamps.length >= limit) {
+  while (aiDailyTimestamps.length > 0 && now - aiDailyTimestamps[0] >= 86_400_000) {
+    aiDailyTimestamps.shift();
+  }
+  if (aiCallTimestamps.length >= hourlyLimit || aiDailyTimestamps.length >= dailyLimit) {
     return false;
   }
   aiCallTimestamps.push(now);
+  aiDailyTimestamps.push(now);
   return true;
 }
 
 function sanitizeDiagnosticReason(err) {
   if (!err) return 'unknown_error';
+  if (err.code === 'FACTUAL_VALIDATION_FAILED') {
+    return 'factual_validation_failed';
+  }
   if (err.code === 'AI_QUOTA_PROTECTED') {
     return 'ai_quota_protected';
   }
@@ -338,6 +349,13 @@ async function generateBallCommentaryGemini(ball, options = {}) {
   if (!oneLine) {
     throw new Error('Empty commentary from Gemini');
   }
+  // Factual check: commentary must reference the batsman or bowler from BALL_DATA
+  const hasEntity =
+    oneLine.toLowerCase().includes(String(ball.batsman).toLowerCase()) ||
+    oneLine.toLowerCase().includes(String(ball.bowler).toLowerCase());
+  if (!hasEntity) {
+    throw new Error('Commentary failed factual entity validation');
+  }
   return oneLine;
 }
 
@@ -650,9 +668,9 @@ function answerMatchQuestionLocal(db, matchId, question) {
     }
   }
 
-  if (q.includes('venue') || q.includes('where') || q.includes('stadium')) {
+  if (q.includes('venue') || q.includes('where') || q.includes('stadium') || q.includes('playing') || q.includes('teams')) {
     return {
-      answer: `This match (${match.title}) is being played at ${match.venue}.`,
+      answer: `${match.team_a} vs ${match.team_b} (${match.title}) at ${match.venue}.`,
       grounded: true,
     };
   }
@@ -664,8 +682,24 @@ function answerMatchQuestionLocal(db, matchId, question) {
   };
 }
 
+function validateGroundedAnswer(answer, groundedContext) {
+  const contextStr = JSON.stringify(groundedContext);
+  const numbersInAnswer = answer.match(/\b\d+(?:\.\d+)?\b/g) || [];
+  for (const num of numbersInAnswer) {
+    // Allow small structural ordinals (#1, #2, #3) or exact match in serialized MATCH_DATA
+    if (!contextStr.includes(num) && !['1', '2', '3'].includes(num)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function answerMatchQuestion(db, matchId, question, options = {}) {
   const local = answerMatchQuestionLocal(db, matchId, question);
+  // Safe refusal short-circuit: never spend LLM budget on out-of-scope questions
+  if (!local.grounded) {
+    return { ...local, aiProvider: 'local-grounded', fallback: false };
+  }
   const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return { ...local, aiProvider: 'local-grounded', fallback: false };
@@ -729,6 +763,13 @@ async function answerMatchQuestion(db, matchId, question, options = {}) {
     if (typeof parsed.answer !== 'string' || !parsed.answer.trim()) {
       throw new Error('Invalid Ask-the-Match JSON');
     }
+    const boundedAnswer = parsed.answer.trim().slice(0, 500);
+    const isGrounded = typeof parsed.grounded === 'boolean' ? parsed.grounded : true;
+    if (isGrounded && !validateGroundedAnswer(boundedAnswer, groundedContext)) {
+      const err = new Error('Factual validation failed');
+      err.code = 'FACTUAL_VALIDATION_FAILED';
+      throw err;
+    }
     recordDiagnostic('ask', {
       provider: 'gemini+local-grounding',
       model,
@@ -736,8 +777,8 @@ async function answerMatchQuestion(db, matchId, question, options = {}) {
       latencyMs: Date.now() - started,
     });
     return {
-      answer: parsed.answer.trim().slice(0, 500),
-      grounded: typeof parsed.grounded === 'boolean' ? parsed.grounded : true,
+      answer: boundedAnswer,
+      grounded: isGrounded,
       aiProvider: 'gemini+local-grounding',
       model,
       fallback: false,

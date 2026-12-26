@@ -10,6 +10,8 @@ const {
 } = require('./auth');
 const { getAiStatus, moderateChat, answerMatchQuestion } = require('./ai');
 const {
+  resolveMatch,
+  getPredictableOver,
   formatMatchRow,
   getLeaderboard,
   getScorecard,
@@ -94,8 +96,18 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
     return true;
   }
 
-  function checkChatRateLimit(userId) {
-    return checkSlidingWindow(chatTimestamps, userId, 5, 10_000);
+  function isChatRateLimited(userId) {
+    const now = Date.now();
+    const list = (chatTimestamps.get(userId) || []).filter((ts) => now - ts < 10_000);
+    chatTimestamps.set(userId, list);
+    return list.length >= 5;
+  }
+
+  function recordChatTimestamp(userId) {
+    const now = Date.now();
+    const list = (chatTimestamps.get(userId) || []).filter((ts) => now - ts < 10_000);
+    list.push(now);
+    chatTimestamps.set(userId, list);
   }
 
   return async function handleRequest(req, res) {
@@ -123,10 +135,11 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
         const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
         const password = typeof body.password === 'string' ? body.password : '';
         const name = typeof body.name === 'string' ? body.name.trim() : '';
+        const minPasswordLen = process.env.NODE_ENV === 'production' ? 8 : 6;
 
-        if (!email || !email.includes('@') || password.length < 4 || !name) {
+        if (!email || !email.includes('@') || password.length < minPasswordLen || !name) {
           return sendJson(res, 400, {
-            error: 'Valid email, name, and password (min 4 characters) are required.',
+            error: `Valid email, name, and password (min ${minPasswordLen} characters) are required.`,
           });
         }
 
@@ -221,16 +234,16 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
         return sendJson(res, 200, { matches });
       }
 
-      // Match-scoped routes
-      const matchRoute = pathname.match(/^\/api\/matches\/(\d+)(?:\/([a-z-]+))?$/);
+      // Match-scoped routes (supports numeric ID or slug such as "demo")
+      const matchRoute = pathname.match(/^\/api\/matches\/([a-zA-Z0-9_-]+)(?:\/([a-z-]+))?$/);
       if (matchRoute) {
-        const matchId = Number(matchRoute[1]);
         const sub = matchRoute[2] || '';
 
-        const matchRow = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
+        const matchRow = resolveMatch(db, matchRoute[1]);
         if (!matchRow) {
           return sendJson(res, 404, { error: 'Match not found' });
         }
+        const matchId = matchRow.id;
 
         // GET /api/matches/:id
         if (method === 'GET' && sub === '') {
@@ -311,17 +324,14 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
             return sendJson(res, 409, { error: 'Match is already completed; predictions are locked.' });
           }
 
-          // Lock check: locked once the over has started or already passed
-          const ballsInTargetOver = db
-            .prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = ? AND innings = ? AND over_num = ?')
-            .get(matchId, innings, over).cnt;
-
-          if (
-            innings < matchRow.innings ||
-            (innings === matchRow.innings && (over < matchRow.current_over || ballsInTargetOver > 0))
-          ) {
+          // Enforce next-over-only predictions and lock once the over starts
+          const expectedNextOver = getPredictableOver(db, matchRow);
+          if (expectedNextOver === null) {
+            return sendJson(res, 409, { error: 'No upcoming over is open for predictions in this innings.' });
+          }
+          if (innings !== matchRow.innings || over !== expectedNextOver) {
             return sendJson(res, 409, {
-              error: `Over ${over} (Innings ${innings}) has already started or completed and is locked.`,
+              error: `Predictions are only open for the next over (Innings ${matchRow.innings}, Over ${expectedNextOver}).`,
             });
           }
 
@@ -389,6 +399,13 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
             return sendJson(res, 400, { error: 'Message text must be 500 characters or fewer' });
           }
 
+          // Check rate limit BEFORE calling external AI moderation
+          if (isChatRateLimited(user.id)) {
+            return sendJson(res, 429, {
+              error: 'Rate limit exceeded: maximum 5 messages per 10 seconds.',
+            });
+          }
+
           const mod = await moderateChat(text, aiOptions);
           if (!mod.allowed) {
             return sendJson(res, 422, {
@@ -397,11 +414,7 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
             });
           }
 
-          if (!checkChatRateLimit(user.id)) {
-            return sendJson(res, 429, {
-              error: 'Rate limit exceeded: maximum 5 messages per 10 seconds.',
-            });
-          }
+          recordChatTimestamp(user.id);
 
           const insertRes = db
             .prepare('INSERT INTO chat_messages (match_id, user_id, user_name, text) VALUES (?, ?, ?, ?)')

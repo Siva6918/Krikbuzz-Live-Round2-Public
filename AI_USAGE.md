@@ -1,0 +1,17 @@
+# AI Usage Log & Grounding Disclosure
+
+## Runtime AI Flows (in `src/ai.js`)
+1. **Ball-by-Ball Commentary (`generateBallCommentary` + `enrichBallCommentaryAsync`)**:
+   - Generates a single line of commentary strictly from stored delivery fields (`batsman`, `bowler`, `runs`, `extraType`, `isWicket`, `over`, `ballInOver`).
+   - Runs synchronously with deterministic templates so the live WebSocket feed is never blocked; optional Gemini enrichment runs fire-and-forget and validates that the batsman or bowler appears in the output.
+2. **Fan Chat Moderation (`moderateChat`)**:
+   - Checks per-user rate limit (`5` messages / `10s`) **before** invoking any external moderation call.
+   - Applies deterministic local rules first, then optionally calls Gemini JSON classification (`{"allowed", "reason"}`), returning HTTP `422` on abuse and falling back safely to local rules on timeout/error.
+3. **Ask the Match (`answerMatchQuestion`)**:
+   - Computes exact match facts from SQLite (`matches`, `balls`, `predictions`).
+   - Refuses out-of-scope questions immediately without spending external LLM budget.
+   - When `GEMINI_API_KEY` is configured, sends only the `MATCH_DATA` JSON and validates that numbers in Gemini's reply exist in `MATCH_DATA`; otherwise falls back to deterministic local answers (`local-grounded-fallback`).
+
+## Provider Status
+- **Local / Default**: No external AI key is required; deterministic data-grounded local engines run by default and are disclosed via `GET /api/ai/status` and in the UI.
+- **Quota & Cost Protection**: `AI_HOURLY_QUOTA` (`200`) and `AI_DAILY_QUOTA` (`1000`) bound external calls.

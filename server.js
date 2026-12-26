@@ -2,7 +2,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { initDb } = require('./src/db');
 const { WebSocketHub } = require('./src/ws');
-const { SimulatorManager } = require('./src/matchEngine');
+const { resolveMatch, SimulatorManager } = require('./src/matchEngine');
 const { createRouter } = require('./src/router');
 
 function createApp(options = {}) {
@@ -21,6 +21,13 @@ function createApp(options = {}) {
     wsHub.handleUpgrade(req, socket);
   });
 
+  if (options.autoStartSimulator) {
+    const demoMatch = resolveMatch(db, 'demo');
+    if (demoMatch) {
+      simulator.start(demoMatch.id, Number(process.env.SIMULATE_INTERVAL_MS) || 2500, { loop: true });
+    }
+  }
+
   function close() {
     simulator.stopAll();
     wsHub.closeAll();
@@ -34,7 +41,9 @@ function createApp(options = {}) {
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
-  const app = createApp();
+  const app = createApp({
+    autoStartSimulator: process.env.AUTO_SIMULATE !== 'false',
+  });
   app.server.listen(port, host, () => {
     console.log(`Krikbuzz Live listening on http://${host}:${port}`);
   });

@@ -31,6 +31,8 @@ function initDb(dbPath) {
 
     CREATE TABLE IF NOT EXISTS matches (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE,
+      cycle INTEGER NOT NULL DEFAULT 1,
       title TEXT NOT NULL,
       team_a TEXT NOT NULL,
       team_b TEXT NOT NULL,
@@ -58,6 +60,7 @@ function initDb(dbPath) {
     CREATE TABLE IF NOT EXISTS balls (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+      cycle INTEGER NOT NULL DEFAULT 1,
       seq INTEGER NOT NULL,
       innings INTEGER NOT NULL,
       over_num INTEGER NOT NULL,
@@ -108,6 +111,22 @@ function initDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_chat_match ON chat_messages(match_id, id);
   `);
 
+  // Safe migrations for existing persistent SQLite files
+  const matchCols = db.prepare('PRAGMA table_info(matches)').all().map((c) => c.name);
+  if (!matchCols.includes('slug')) {
+    db.exec('ALTER TABLE matches ADD COLUMN slug TEXT;');
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_matches_slug ON matches(slug);');
+    db.exec("UPDATE matches SET slug = 'demo' WHERE id = 1 AND slug IS NULL;");
+    db.exec("UPDATE matches SET slug = 'match-' || id WHERE id > 1 AND slug IS NULL;");
+  }
+  if (!matchCols.includes('cycle')) {
+    db.exec('ALTER TABLE matches ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;');
+  }
+  const ballCols = db.prepare('PRAGMA table_info(balls)').all().map((c) => c.name);
+  if (!ballCols.includes('cycle')) {
+    db.exec('ALTER TABLE balls ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;');
+  }
+
   seedDatabase(db);
   return db;
 }
@@ -139,14 +158,15 @@ function seedDatabase(db) {
   if (matchCount === 0) {
     const insertMatch = db.prepare(`
       INSERT INTO matches (
-        title, team_a, team_b, team_a_short, team_b_short, venue, format,
+        slug, cycle, title, team_a, team_b, team_a_short, team_b_short, venue, format,
         max_overs, status, innings, batting_team, bowling_team,
         runs, wickets, legal_balls, current_over
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    // Match 1: Live T20 with 1 completed over (6 balls) so scoreboard & Ask the Match have immediate data
+    // Match 1: Live T20 ('demo') with 1 completed over (6 balls)
     const m1 = insertMatch.run(
+      'demo',
       'Royal Strikers vs Coastal Titans — Match 12',
       'Royal Strikers',
       'Coastal Titans',
@@ -211,6 +231,7 @@ function seedDatabase(db) {
 
     // Match 2: Second live/ready T20 match
     insertMatch.run(
+      'match-2',
       'Northern Knights vs Deccan Chargers — Match 13',
       'Northern Knights',
       'Deccan Chargers',

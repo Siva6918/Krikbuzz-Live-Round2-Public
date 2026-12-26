@@ -26,6 +26,7 @@ const els = {
   oversDisplay: document.getElementById('overs-display'),
   runrateDisplay: document.getElementById('runrate-display'),
   targetDisplay: document.getElementById('target-display'),
+  innings1Summary: document.getElementById('innings1-summary'),
   resultBanner: document.getElementById('result-banner'),
   recentBalls: document.getElementById('recent-balls'),
   adminPanel: document.getElementById('admin-panel'),
@@ -171,10 +172,18 @@ function renderScoreboard() {
   els.matchStatusBadge.className = `badge ${m.status === 'completed' ? 'badge-completed' : 'badge-live'}`;
 
   if (m.target) {
-    els.targetDisplay.textContent = `Target ${m.target}`;
+    const rrrText = m.requiredRunRate != null ? ` • RRR ${Number(m.requiredRunRate).toFixed(2)}` : '';
+    els.targetDisplay.textContent = `Target ${m.target}${rrrText}`;
     els.targetDisplay.classList.remove('hidden');
   } else {
     els.targetDisplay.classList.add('hidden');
+  }
+
+  if (m.innings === 2 && m.innings1Runs != null && els.innings1Summary) {
+    els.innings1Summary.textContent = `1st Innings: ${m.bowlingTeam} ${m.innings1Runs}/${m.innings1Wickets} (${m.innings1Overs} ov)`;
+    els.innings1Summary.classList.remove('hidden');
+  } else if (els.innings1Summary) {
+    els.innings1Summary.classList.add('hidden');
   }
 
   if (m.status === 'completed' && m.resultText) {
@@ -394,6 +403,33 @@ function setWsBadge(mode, text) {
   els.wsStatusText.textContent = text;
 }
 
+async function reconcileAfterReconnect(matchId) {
+  try {
+    const [matchRes, lbData, chatData, scData] = await Promise.all([
+      api(`/api/matches/${matchId}`),
+      api(`/api/matches/${matchId}/leaderboard`),
+      api(`/api/matches/${matchId}/chat`),
+      api(`/api/matches/${matchId}/scorecard`),
+    ]);
+    if (matchRes.match) {
+      const idx = state.matches.findIndex((m) => m.id === matchRes.match.id);
+      if (idx !== -1) state.matches[idx] = matchRes.match;
+      if (matchRes.match.id === state.activeMatchId) renderScoreboard();
+    }
+    renderLeaderboard(lbData.leaderboard);
+    renderScorecard(scData.scorecard);
+    els.chatMessages.innerHTML = '';
+    if (!chatData.messages || chatData.messages.length === 0) {
+      els.chatMessages.innerHTML = '<p class="empty-state">No chat messages yet. Say hello!</p>';
+    } else {
+      for (const m of chatData.messages) appendChatMessage(m);
+    }
+    loadMyPredictions();
+  } catch {
+    // ignore transient reconnect sync errors
+  }
+}
+
 function connectWebSocket(matchId) {
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
@@ -405,6 +441,7 @@ function connectWebSocket(matchId) {
     state.ws = null;
   }
 
+  const wasReconnecting = state.reconnectAttempts > 0;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${proto}//${location.host}/ws?matchId=${matchId}&since=${state.lastSeq}`;
   setWsBadge('', 'Connecting...');
@@ -415,6 +452,9 @@ function connectWebSocket(matchId) {
   ws.onopen = () => {
     state.reconnectAttempts = 0;
     setWsBadge('live', 'Live');
+    if (wasReconnecting) {
+      reconcileAfterReconnect(matchId);
+    }
   };
 
   ws.onmessage = (event) => {
@@ -752,19 +792,31 @@ document.querySelectorAll('.chip-btn').forEach((btn) => {
   });
 });
 
-// Mobile Tabs
-document.querySelectorAll('.mobile-tab').forEach((tab) => {
-  tab.addEventListener('click', () => {
-    const target = tab.dataset.panel;
-    state.mobilePanel = target;
-    document.querySelectorAll('.mobile-tab').forEach((t) => {
-      const active = t.dataset.panel === target;
-      t.classList.toggle('active', active);
-      t.setAttribute('aria-selected', String(active));
-    });
-    document.querySelectorAll('[data-panel-group]').forEach((el) => {
-      el.classList.toggle('mobile-hidden', el.dataset.panelGroup !== target);
-    });
+// Mobile Tabs with keyboard ArrowLeft/ArrowRight navigation
+const mobileTabs = [...document.querySelectorAll('.mobile-tab')];
+function activateMobileTab(tab) {
+  const target = tab.dataset.panel;
+  state.mobilePanel = target;
+  mobileTabs.forEach((t) => {
+    const active = t.dataset.panel === target;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', String(active));
+    t.setAttribute('tabindex', active ? '0' : '-1');
+  });
+  document.querySelectorAll('[data-panel-group]').forEach((el) => {
+    el.classList.toggle('mobile-hidden', el.dataset.panelGroup !== target);
+  });
+}
+
+mobileTabs.forEach((tab, idx) => {
+  tab.addEventListener('click', () => activateMobileTab(tab));
+  tab.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const nextIdx = e.key === 'ArrowRight' ? (idx + 1) % mobileTabs.length : (idx - 1 + mobileTabs.length) % mobileTabs.length;
+      activateMobileTab(mobileTabs[nextIdx]);
+      mobileTabs[nextIdx].focus();
+    }
   });
 });
 

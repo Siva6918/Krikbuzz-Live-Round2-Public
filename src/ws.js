@@ -129,19 +129,22 @@ class WebSocketHub {
       return;
     }
 
-    const matchId = Number(url.searchParams.get('matchId'));
-    if (!Number.isInteger(matchId) || matchId <= 0) {
+    const rawMatchId = url.searchParams.get('matchId');
+    if (!rawMatchId || !/^[a-zA-Z0-9_-]+$/.test(rawMatchId)) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
       return;
     }
 
-    const matchExists = this.db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
+    const matchExists = /^\d+$/.test(rawMatchId)
+      ? this.db.prepare('SELECT id FROM matches WHERE id = ?').get(Number(rawMatchId))
+      : this.db.prepare('SELECT id FROM matches WHERE slug = ?').get(rawMatchId);
     if (!matchExists) {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
       return;
     }
+    const matchId = matchExists.id;
 
     const key = req.headers['sec-websocket-key'];
     if (!key) {

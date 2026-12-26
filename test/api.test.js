@@ -560,4 +560,44 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     });
     assert.equal(limitedAuth.status, 429);
   });
+
+  test('11. Literal demo slug works in REST and WebSocket, and next-over-only predictions enforced', async () => {
+    const demoBalls = await reqJson('/api/matches/demo/balls?since=0');
+    assert.equal(demoBalls.status, 200);
+    assert.ok(demoBalls.body.balls.length >= 6);
+
+    const demoWs = await connectWs(port, '/ws?matchId=demo&since=12');
+    const first = await demoWs.nextMessage();
+    assert.equal(first.type, 'ball');
+    assert.equal(first.seq, 13);
+    demoWs.close();
+
+    // Arbitrary far-future over (over 15 when next over is 4) -> rejected with 409
+    const farOver = await reqJson('/api/matches/demo/predictions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 15, bucket: '6-10' }),
+    });
+    assert.equal(farOver.status, 409);
+  });
+
+  test('12. Simulator auto-starts, loops across completed cycles, and retains increasing seq', async () => {
+    const { startNextMatchCycle } = require('../src/matchEngine');
+    const loopApp = createApp({ dbPath: ':memory:', autoStartSimulator: true });
+    try {
+      assert.equal(loopApp.simulator.isRunning(1), true);
+      loopApp.simulator.stop(1);
+
+      const beforeBalls = loopApp.db.prepare('SELECT COUNT(*) AS cnt, MAX(seq) AS maxSeq FROM balls WHERE match_id = 1').get();
+      startNextMatchCycle(loopApp.db, 1, loopApp.wsHub);
+      const stepped = loopApp.simulator.step(1);
+
+      assert.equal(stepped.match.cycle, 2);
+      assert.equal(stepped.ball.seq, beforeBalls.maxSeq + 1);
+      const afterCount = loopApp.db.prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = 1').get().cnt;
+      assert.equal(afterCount, beforeBalls.cnt + 1);
+    } finally {
+      loopApp.close();
+    }
+  });
 });

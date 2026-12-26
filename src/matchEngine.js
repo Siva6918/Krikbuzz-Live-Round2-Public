@@ -42,11 +42,22 @@ function formatOvers(legalBalls) {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
 }
 
+function resolveMatch(db, idOrSlug) {
+  if (idOrSlug === null || idOrSlug === undefined) return null;
+  const raw = String(idOrSlug).trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) {
+    return db.prepare('SELECT * FROM matches WHERE id = ?').get(Number(raw)) || null;
+  }
+  return db.prepare('SELECT * FROM matches WHERE slug = ?').get(raw) || null;
+}
+
 function getPredictableOver(db, row) {
   if (row.status === 'completed') return null;
+  const cycle = row.cycle || 1;
   const ballsInCurrentOver = db
-    .prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = ? AND innings = ? AND over_num = ?')
-    .get(row.id, row.innings, row.current_over).cnt;
+    .prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ?')
+    .get(row.id, cycle, row.innings, row.current_over).cnt;
 
   if (ballsInCurrentOver === 0) {
     return row.current_over;
@@ -60,8 +71,16 @@ function getPredictableOver(db, row) {
 function formatMatchRow(row, db = null) {
   const runRate = row.legal_balls > 0 ? Number(((row.runs * 6) / row.legal_balls).toFixed(2)) : 0;
   const predictableOver = db ? getPredictableOver(db, row) : row.current_over;
+  let requiredRunRate = null;
+  if (row.innings === 2 && row.target != null && row.status !== 'completed') {
+    const ballsLeft = Math.max(0, row.max_overs * 6 - row.legal_balls);
+    const runsNeeded = Math.max(0, row.target - row.runs);
+    requiredRunRate = ballsLeft > 0 ? Number(((runsNeeded * 6) / ballsLeft).toFixed(2)) : null;
+  }
   return {
     id: row.id,
+    slug: row.slug || `match-${row.id}`,
+    cycle: row.cycle || 1,
     title: row.title,
     teamA: row.team_a,
     teamB: row.team_b,
@@ -87,6 +106,7 @@ function formatMatchRow(row, db = null) {
     innings1LegalBalls: row.innings1_legal_balls,
     innings1Overs: row.innings1_legal_balls != null ? formatOvers(row.innings1_legal_balls) : null,
     target: row.target,
+    requiredRunRate,
     resultText: row.result_text,
     createdAt: row.created_at,
   };
@@ -115,9 +135,10 @@ function getScorecard(db, matchId) {
   const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
   if (!match) return null;
 
+  const cycle = match.cycle || 1;
   const balls = db
-    .prepare('SELECT * FROM balls WHERE match_id = ? ORDER BY seq ASC')
-    .all(matchId);
+    .prepare('SELECT * FROM balls WHERE match_id = ? AND cycle = ? ORDER BY seq ASC')
+    .all(matchId, cycle);
 
   const inningsMap = new Map();
   for (const b of balls) {
@@ -201,7 +222,7 @@ function getScorecard(db, matchId) {
   };
 }
 
-function scorePredictionsForOver(db, matchId, innings, overNum) {
+function scorePredictionsForOver(db, matchId, innings, overNum, cycle = 1) {
   const pending = db
     .prepare(`
       SELECT id, bucket FROM predictions
@@ -215,9 +236,9 @@ function scorePredictionsForOver(db, matchId, innings, overNum) {
     .prepare(`
       SELECT COALESCE(SUM(runs), 0) AS totalRuns
       FROM balls
-      WHERE match_id = ? AND innings = ? AND over_num = ?
+      WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ?
     `)
-    .get(matchId, innings, overNum);
+    .get(matchId, cycle, innings, overNum);
 
   const actualRuns = overRow ? overRow.totalRuns : 0;
   const actualBucket = getBucketForRuns(actualRuns);
@@ -311,16 +332,18 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
   let scoredOver = false;
 
   try {
+    const cycle = match.cycle || 1;
     const insertRes = db
       .prepare(`
         INSERT INTO balls (
-          match_id, seq, innings, over_num, ball_in_over, batsman, bowler,
+          match_id, cycle, seq, innings, over_num, ball_in_over, batsman, bowler,
           runs, batsman_runs, extras, extra_type, is_legal, is_wicket, wicket_type,
           dismissed_batsman, commentary
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         matchId,
+        cycle,
         nextSeq,
         match.innings,
         overNum,
@@ -351,7 +374,7 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
       (match.innings === 2 && match.target != null && newRuns >= match.target);
 
     if (overCompleted || inningsEnded) {
-      scoredOver = scorePredictionsForOver(db, matchId, match.innings, overNum);
+      scoredOver = scorePredictionsForOver(db, matchId, match.innings, overNum, cycle);
     }
 
     if (inningsEnded && match.innings === 1) {
@@ -431,29 +454,66 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
   return { ball, match: formattedMatch, scoredOver };
 }
 
+function startNextMatchCycle(db, matchId, wsHub) {
+  const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
+  if (!match) return null;
+
+  const nextCycle = (match.cycle || 1) + 1;
+  db.prepare(`
+    UPDATE matches
+    SET cycle = ?,
+        status = 'live',
+        innings = 1,
+        batting_team = team_a,
+        bowling_team = team_b,
+        runs = 0,
+        wickets = 0,
+        legal_balls = 0,
+        current_over = 1,
+        innings1_runs = NULL,
+        innings1_wickets = NULL,
+        innings1_legal_balls = NULL,
+        target = NULL,
+        result_text = NULL
+    WHERE id = ?
+  `).run(nextCycle, matchId);
+
+  const updated = formatMatchRow(db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId), db);
+  if (wsHub) {
+    wsHub.broadcastEvent(matchId, { type: 'match_update', match: updated });
+  }
+  return updated;
+}
+
 class SimulatorManager {
   constructor(db, wsHub, aiOptions = {}) {
     this.db = db;
     this.wsHub = wsHub;
     this.aiOptions = aiOptions;
-    this.timers = new Map(); // matchId -> { timer, intervalMs }
+    this.timers = new Map(); // matchId -> { timer, intervalMs, loop }
   }
 
   isRunning(matchId) {
     return this.timers.has(matchId);
   }
 
-  start(matchId, requestedIntervalMs = 2500) {
+  start(matchId, requestedIntervalMs = 2500, options = {}) {
     const match = this.db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
     if (!match) {
       const err = new Error('Match not found');
       err.statusCode = 404;
       throw err;
     }
+
+    const loop = options.loop !== undefined ? Boolean(options.loop) : true;
     if (match.status === 'completed') {
-      const err = new Error('Match is already completed');
-      err.statusCode = 409;
-      throw err;
+      if (loop) {
+        startNextMatchCycle(this.db, matchId, this.wsHub);
+      } else {
+        const err = new Error('Match is already completed');
+        err.statusCode = 409;
+        throw err;
+      }
     }
 
     // Enforce at least one ball every 3 seconds (<= 3000ms)
@@ -466,9 +526,17 @@ class SimulatorManager {
     const timer = setInterval(() => {
       try {
         const current = this.db.prepare('SELECT status FROM matches WHERE id = ?').get(matchId);
-        if (!current || current.status === 'completed') {
+        if (!current) {
           this.stop(matchId);
           return;
+        }
+        if (current.status === 'completed') {
+          if (loop) {
+            startNextMatchCycle(this.db, matchId, this.wsHub);
+          } else {
+            this.stop(matchId);
+            return;
+          }
         }
         this.step(matchId);
       } catch {
@@ -477,8 +545,8 @@ class SimulatorManager {
     }, intervalMs);
     timer.unref();
 
-    this.timers.set(matchId, { timer, intervalMs });
-    return { running: true, matchId, intervalMs };
+    this.timers.set(matchId, { timer, intervalMs, loop });
+    return { running: true, matchId, intervalMs, loop };
   }
 
   stop(matchId) {
@@ -547,6 +615,8 @@ class SimulatorManager {
 }
 
 module.exports = {
+  resolveMatch,
+  getPredictableOver,
   getBucketForRuns,
   scoreBucketPoints,
   formatOvers,
@@ -555,5 +625,6 @@ module.exports = {
   getScorecard,
   scorePredictionsForOver,
   recordBall,
+  startNextMatchCycle,
   SimulatorManager,
 };

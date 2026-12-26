@@ -44,14 +44,21 @@ In `NODE_ENV=production`, neither `admin123` nor demo fan passwords (`fan123`, `
 - **Ephemeral storage**: On Render's free tier, `data/krikbuzz.db` lives on ephemeral container storage and resets to the initial seeded matches/users on every deploy, restart, or spin-down.
 - **Idle spin-down**: Free web services spin down after ~15 minutes of inactivity, causing a cold-start delay (~30–60s) on the next request and stopping any running in-memory simulator timers. Active WebSocket clients automatically reconnect with `since=<lastSeq>`.
 
-## Demo Accounts
+## Evaluator & Demo Accounts
 
-| Role  | Email                  | Password   |
-|-------|------------------------|------------|
-| Admin | `admin@krikbuzz.live`  | `admin123` |
-| Fan   | `fan@krikbuzz.live`    | `fan123`   |
-| Fan   | `priya@krikbuzz.live`  | `priya123` |
-| Fan   | `rohan@krikbuzz.live`  | `rohan123` |
+- **Local Development (`NODE_ENV !== 'production'`)**:
+  - Demo Admin: `admin@krikbuzz.live` / `admin123`
+  - Demo Fans: `fan@krikbuzz.live` / `fan123`, `priya@krikbuzz.live` / `priya123`, `rohan@krikbuzz.live` / `rohan123`
+- **Public Production (`NODE_ENV=production`)**:
+  - Default demo passwords are **not** seeded. Evaluators can create a fan account via **Sign Up** (`POST /api/auth/signup`, min 8-char password) without affecting admin privileges.
+  - Literal match slug `demo` is supported everywhere: `GET /api/matches/demo/balls?since=0`, `GET /api/matches/demo/scorecard`, `WS /ws?matchId=demo&since=0`.
+  - The demo simulator auto-starts on boot at `2500ms` (`<= 3s`) and loops continuously across cycles while retaining increasing `seq` numbers and ball history.
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — system components, WebSocket replay, cycle persistence, and rate limits
+- [AI_USAGE.md](AI_USAGE.md) — runtime AI flows, factual validation, quota protection, and fallback disclosure
+- [.env.example](.env.example) — all supported environment variables
 
 ## AI Grounding & Provider Disclosure
 

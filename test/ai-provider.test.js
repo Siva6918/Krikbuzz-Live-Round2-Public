@@ -359,4 +359,75 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
       quotaApp.close();
     }
   });
+
+  test('8. Factual validator rejects hallucinated numbers and rate limit runs before external moderation', async () => {
+    let modCalls = 0;
+    const valApp = createApp({
+      dbPath: ':memory:',
+      aiOptions: {
+        apiKey: FAKE_KEY,
+        timeoutMs: 200,
+        fetchImpl: async (_url, init) => {
+          const promptText = JSON.parse(init.body).contents[0].parts[0].text;
+          if (promptText.includes('fan-chat moderator')) {
+            modCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return { candidates: [{ content: { parts: [{ text: '{"allowed":true,"reason":"ok"}' }] } }] };
+              },
+            };
+          }
+          // Hallucinated number 999 not present in MATCH_DATA
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                candidates: [{ content: { parts: [{ text: '{"grounded":true,"answer":"Top scorer has 999 runs."}' }] } }],
+              };
+            },
+          };
+        },
+      },
+    });
+    await new Promise((resolve) => valApp.server.listen(0, '127.0.0.1', resolve));
+    const valUrl = `http://127.0.0.1:${valApp.server.address().port}`;
+    try {
+      const askRes = await fetch(`${valUrl}/api/matches/demo/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Who is the top scorer?' }),
+      });
+      const askData = await askRes.json();
+      assert.equal(askRes.status, 200);
+      assert.equal(askData.fallback, true);
+      assert.equal(askData.fallbackReason, 'factual_validation_failed');
+
+      const loginRes = await fetch(`${valUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'fan@krikbuzz.live', password: 'fan123' }),
+      }).then((r) => r.json());
+
+      for (let i = 0; i < 5; i++) {
+        await fetch(`${valUrl}/api/matches/demo/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${loginRes.token}` },
+          body: JSON.stringify({ text: `Msg ${i}` }),
+        });
+      }
+      const callsBefore6th = modCalls;
+      const sixth = await fetch(`${valUrl}/api/matches/demo/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${loginRes.token}` },
+        body: JSON.stringify({ text: 'Msg 6' }),
+      });
+      assert.equal(sixth.status, 429);
+      assert.equal(modCalls, callsBefore6th, 'Rate limit must block before calling external moderation');
+    } finally {
+      valApp.close();
+    }
+  });
 });

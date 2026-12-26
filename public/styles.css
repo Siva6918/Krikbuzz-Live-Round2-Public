@@ -254,6 +254,16 @@ body {
   font-weight: 600;
 }
 
+.innings-summary {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.85rem;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: 8px;
+  font-size: 0.88rem;
+  color: #bae6fd;
+}
+
 .result-banner {
   margin-top: 0.9rem;
   padding: 0.6rem 0.9rem;
