@@ -112,6 +112,7 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushMan
   const authIpTimestamps = new Map();
   const askIpTimestamps = new Map();
   const pushIpTimestamps = new Map();
+  const pushUserTimestamps = new Map();
   // 2-second server-side cache for deterministic /insights
   const insightsCache = new Map();
 
@@ -165,18 +166,23 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushMan
         if (!pushManager || !pushManager.getPublicConfig().enabled) {
           return sendJson(res, 503, { error: 'Push notifications are not enabled (VAPID keys not configured).' });
         }
-        if (!checkSlidingWindow(pushIpTimestamps, getClientIp(req), 10, 60_000)) {
+        const user = authenticateRequest(req, db);
+        if (!user) return sendJson(res, 401, { error: 'Authentication required' });
+        if (!checkSlidingWindow(pushIpTimestamps, getClientIp(req), 10, 60_000) || !checkSlidingWindow(pushUserTimestamps, user.id, 6, 60_000)) {
           return sendJson(res, 429, { error: 'Too many push subscription requests. Please try again later.' });
         }
         const body = await readJsonBody(req, 4096);
-        const result = pushManager.subscribe(body.subscription, body.topics);
+        const result = pushManager.subscribe(body.subscription, body.topics, user.id);
         return sendJson(res, 201, result);
       }
 
       if (method === 'POST' && pathname === '/api/push/unsubscribe') {
         if (!pushManager) return sendJson(res, 503, { error: 'Push service unavailable' });
-        const body = await readJsonBody(req);
-        const result = pushManager.unsubscribe(body.endpoint);
+        const user = authenticateRequest(req, db);
+        if (!user) return sendJson(res, 401, { error: 'Authentication required' });
+        if (!checkSlidingWindow(pushUserTimestamps, user.id, 6, 60_000)) return sendJson(res, 429, { error: 'Too many push subscription requests' });
+        const body = await readJsonBody(req, 4096);
+        const result = pushManager.unsubscribe(body.endpoint, user.id);
         return sendJson(res, 200, result);
       }
 
