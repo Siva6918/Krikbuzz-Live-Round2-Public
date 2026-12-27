@@ -54,8 +54,37 @@ function initDb(dbPath) {
       innings1_legal_balls INTEGER,
       target INTEGER,
       result_text TEXT,
+      toss_text TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS fixtures (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      day TEXT NOT NULL,
+      slot INTEGER NOT NULL,
+      cycle INTEGER,
+      team_a TEXT NOT NULL,
+      team_b TEXT NOT NULL,
+      team_a_short TEXT NOT NULL,
+      team_b_short TEXT NOT NULL,
+      venue TEXT NOT NULL,
+      start_ts TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('upcoming', 'live', 'completed')) DEFAULT 'upcoming',
+      result_text TEXT,
+      team_a_score TEXT,
+      team_b_score TEXT,
+      scorecard_json TEXT,
+      key_moments_json TEXT,
+      player_of_match TEXT,
+      toss_text TEXT,
+      total_deliveries INTEGER,
+      interval_ms INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(day, slot)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_fixtures_day_slot ON fixtures(day, slot);
+    CREATE INDEX IF NOT EXISTS idx_fixtures_cycle ON fixtures(cycle);
 
     CREATE TABLE IF NOT EXISTS balls (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,6 +150,15 @@ function initDb(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_chat_match ON chat_messages(match_id, id);
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT NOT NULL UNIQUE,
+      keys TEXT NOT NULL,
+      topics TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_sent_at TEXT
+    );
   `);
 
   // Safe migrations for existing persistent SQLite files
@@ -134,9 +172,27 @@ function initDb(dbPath) {
   if (!matchCols.includes('cycle')) {
     db.exec('ALTER TABLE matches ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;');
   }
+  if (!matchCols.includes('toss_text')) {
+    db.exec('ALTER TABLE matches ADD COLUMN toss_text TEXT;');
+  }
   const ballCols = db.prepare('PRAGMA table_info(balls)').all().map((c) => c.name);
   if (!ballCols.includes('cycle')) {
     db.exec('ALTER TABLE balls ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;');
+  }
+  const additiveBallCols = [
+    ['non_striker', 'TEXT'],
+    ['fielder', 'TEXT'],
+    ['shot_direction', 'TEXT'],
+    ['delivery_line', 'TEXT'],
+    ['delivery_length', 'TEXT'],
+    ['is_free_hit', 'INTEGER NOT NULL DEFAULT 0'],
+    ['commentary_lines', 'TEXT'],
+    ['over_summary', 'TEXT'],
+  ];
+  for (const [col, type] of additiveBallCols) {
+    if (!ballCols.includes(col)) {
+      db.exec(`ALTER TABLE balls ADD COLUMN ${col} ${type};`);
+    }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_seq ON balls(match_id, cycle, seq);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_over ON balls(match_id, cycle, innings, over_num);');
@@ -223,7 +279,7 @@ function seedDatabase(db) {
       ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    // Match 1: Live T20 ('demo') with 1 completed over (6 balls)
+    // Match 1: Live 35-Over ('demo') with 1 completed over (6 balls) using fictional players
     const m1 = insertMatch.run(
       'demo',
       'Royal Strikers vs Coastal Titans — Match 12',
@@ -231,9 +287,9 @@ function seedDatabase(db) {
       'Coastal Titans',
       'RST',
       'CTI',
-      'M. Chinnaswamy Stadium, Bengaluru',
-      'T20',
-      20,
+      'Orion Park, Zenithabad',
+      '35-Over',
+      35,
       'live',
       1,
       'Royal Strikers',
@@ -246,26 +302,27 @@ function seedDatabase(db) {
     const match1Id = Number(m1.lastInsertRowid);
 
     const seedBalls = [
-      { seq: 1, over: 1, ball: 1, bat: 'V. Kohli', bowl: 'J. Bumrah', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.1: J. Bumrah to V. Kohli, 1 run — tucked neatly off the pads to deep square leg.' },
-      { seq: 2, over: 1, ball: 2, bat: 'R. Sharma', bowl: 'J. Bumrah', runs: 0, bRuns: 0, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.2: J. Bumrah to R. Sharma, no run — sharp seam movement, defended solidly back down the pitch.' },
-      { seq: 3, over: 1, ball: 3, bat: 'R. Sharma', bowl: 'J. Bumrah', runs: 4, bRuns: 4, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.3: J. Bumrah to R. Sharma, FOUR — crisp pull shot through mid-wicket, races to the fence!' },
-      { seq: 4, over: 1, ball: 4, bat: 'R. Sharma', bowl: 'J. Bumrah', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.4: J. Bumrah to R. Sharma, 1 run — guided down to third man for a quick single.' },
-      { seq: 5, over: 1, ball: 5, bat: 'V. Kohli', bowl: 'J. Bumrah', runs: 2, bRuns: 2, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.5: J. Bumrah to V. Kohli, 2 runs — punched into the gap at cover, good running between the wickets.' },
-      { seq: 6, over: 1, ball: 6, bat: 'V. Kohli', bowl: 'J. Bumrah', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, comm: '0.6: J. Bumrah to V. Kohli, 1 run — pushed to long-on to keep the strike for the next over.' },
+      { seq: 1, over: 1, ball: 1, bat: 'Aarav Kulkarni', nonStriker: 'Devansh Rao', bowl: 'Nakul Bhasin', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'deep square leg', line: 'middle and leg', length: 'good length', comm: '0.1: Nakul Bhasin to Aarav Kulkarni, 1 run — tucked neatly off the pads to deep square leg.' },
+      { seq: 2, over: 1, ball: 2, bat: 'Devansh Rao', nonStriker: 'Aarav Kulkarni', bowl: 'Nakul Bhasin', runs: 0, bRuns: 0, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'point', line: 'fourth-stump channel', length: 'good length', comm: '0.2: Nakul Bhasin to Devansh Rao, no run — sharp seam movement, defended solidly back down the pitch.' },
+      { seq: 3, over: 1, ball: 3, bat: 'Devansh Rao', nonStriker: 'Aarav Kulkarni', bowl: 'Nakul Bhasin', runs: 4, bRuns: 4, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'mid-wicket', line: 'at the stumps', length: 'short of a length', comm: '0.3: Nakul Bhasin to Devansh Rao, FOUR — crisp pull shot through mid-wicket, races to the fence!' },
+      { seq: 4, over: 1, ball: 4, bat: 'Devansh Rao', nonStriker: 'Aarav Kulkarni', bowl: 'Nakul Bhasin', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'third man', line: 'off stump', length: 'good length', comm: '0.4: Nakul Bhasin to Devansh Rao, 1 run — guided down to third man for a quick single.' },
+      { seq: 5, over: 1, ball: 5, bat: 'Aarav Kulkarni', nonStriker: 'Devansh Rao', bowl: 'Nakul Bhasin', runs: 2, bRuns: 2, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'extra cover', line: 'off stump', length: 'full', comm: '0.5: Nakul Bhasin to Aarav Kulkarni, 2 runs — punched into the gap at cover, good running between the wickets.' },
+      { seq: 6, over: 1, ball: 6, bat: 'Aarav Kulkarni', nonStriker: 'Devansh Rao', bowl: 'Nakul Bhasin', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'long-on', line: 'middle and leg', length: 'good length', comm: '0.6: Nakul Bhasin to Aarav Kulkarni, 1 run — pushed to long-on to keep the strike for the next over.' },
     ];
 
     const insertBall = db.prepare(`
       INSERT INTO balls (
-        match_id, seq, innings, over_num, ball_in_over, batsman, bowler,
+        match_id, seq, innings, over_num, ball_in_over, batsman, non_striker, bowler,
         runs, batsman_runs, extras, extra_type, is_legal, is_wicket, wicket_type,
-        dismissed_batsman, commentary
-      ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+        dismissed_batsman, shot_direction, delivery_line, delivery_length, commentary
+      ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
     `);
 
     for (const b of seedBalls) {
       insertBall.run(
-        match1Id, b.seq, b.over, b.ball, b.bat, b.bowl,
-        b.runs, b.bRuns, b.extras, b.extraType, b.legal, b.wkt, b.wktType, b.comm
+        match1Id, b.seq, b.over, b.ball, b.bat, b.nonStriker, b.bowl,
+        b.runs, b.bRuns, b.extras, b.extraType, b.legal, b.wkt, b.wktType,
+        b.shot, b.line, b.length, b.comm
       );
     }
 
@@ -285,10 +342,10 @@ function seedDatabase(db) {
         VALUES (?, ?, ?, ?)
       `);
       insertChat.run(match1Id, fanUser.id, 'Aarav Sharma', 'Great start by Royal Strikers in the powerplay!');
-      insertChat.run(match1Id, priyaUser.id, 'Priya Nair', 'Bumrah bowling tight lines, Over 2 will be crucial.');
+      insertChat.run(match1Id, priyaUser.id, 'Priya Nair', 'Bhasin bowling tight lines, Over 2 will be crucial.');
     }
 
-    // Match 2: Second live/ready T20 match
+    // Match 2: Second ready 35-over match
     insertMatch.run(
       'match-2',
       'Northern Knights vs Deccan Chargers — Match 13',
@@ -296,10 +353,10 @@ function seedDatabase(db) {
       'Deccan Chargers',
       'NKN',
       'DCH',
-      'Wankhede Stadium, Mumbai',
-      'T20',
-      20,
-      'live',
+      'Frostpeak Ground, Northvale',
+      '35-Over',
+      35,
+      'upcoming',
       1,
       'Northern Knights',
       'Deccan Chargers',

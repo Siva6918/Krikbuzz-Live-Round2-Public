@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <path d="M24 3l17 9v13c0 10-7 17-17 20C14 42 7 35 7 25V12L24 3z" fill="#14532d" stroke="#22c55e" stroke-width="2.5"/>
+  <polygon points="24,10 30,17 24,24 18,17" fill="#86efac" opacity="0.9"/>
+  <text x="24" y="36" text-anchor="middle" fill="#fff" font-family="system-ui,sans-serif" font-weight="900" font-size="11" letter-spacing="0.5">EMB</text>
+</svg>

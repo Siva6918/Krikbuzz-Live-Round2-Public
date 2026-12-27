@@ -15,8 +15,12 @@ const {
   formatMatchRow,
   getLeaderboard,
   getScorecard,
+  getMatchInsights,
+  ensureDayFixturesInDb,
+  getLeagueTable,
   recordBall,
 } = require('./matchEngine');
+const { FRANCHISES, getIstDayAndSlot } = require('./league');
 const { formatBallRow } = require('./ws');
 
 const MIME_TYPES = {
@@ -24,6 +28,7 @@ const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -69,12 +74,14 @@ function readJsonBody(req) {
   });
 }
 
-function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
+function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushManager = null }) {
   // Per-user sliding window for chat rate limiting: 5 messages per 10 seconds
   const chatTimestamps = new Map();
   // Per-IP sliding windows for auth (25 / 60s) and ask (15 / 60s)
   const authIpTimestamps = new Map();
   const askIpTimestamps = new Map();
+  // 2-second server-side cache for deterministic /insights
+  const insightsCache = new Map();
 
   function getClientIp(req) {
     const xff = req.headers['x-forwarded-for'];
@@ -114,6 +121,26 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
       // AI status disclosure
       if (method === 'GET' && pathname === '/api/ai/status') {
         return sendJson(res, 200, getAiStatus());
+      }
+
+      // Web Push endpoints
+      if (method === 'GET' && pathname === '/api/push/public-key') {
+        if (!pushManager) return sendJson(res, 200, { publicKey: null, enabled: false });
+        return sendJson(res, 200, pushManager.getPublicConfig());
+      }
+
+      if (method === 'POST' && pathname === '/api/push/subscribe') {
+        if (!pushManager) return sendJson(res, 503, { error: 'Push service unavailable' });
+        const body = await readJsonBody(req);
+        const result = pushManager.subscribe(body.subscription, body.topics);
+        return sendJson(res, 201, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/push/unsubscribe') {
+        if (!pushManager) return sendJson(res, 503, { error: 'Push service unavailable' });
+        const body = await readJsonBody(req);
+        const result = pushManager.unsubscribe(body.endpoint);
+        return sendJson(res, 200, result);
       }
 
       // Auth: Signup
@@ -214,14 +241,109 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
         return sendJson(res, 200, { user: sanitizeUser(user) });
       }
 
-      // List matches
+      // List matches (demo always first; never list unstarted fixture as live)
       if (method === 'GET' && pathname === '/api/matches') {
-        const rows = db.prepare('SELECT * FROM matches ORDER BY id ASC').all();
+        const rows = db
+          .prepare("SELECT * FROM matches ORDER BY CASE WHEN slug = 'demo' THEN 0 ELSE 1 END, id ASC")
+          .all();
         const matches = rows.map((r) => ({
           ...formatMatchRow(r, db),
           simulatorRunning: simulator.isRunning(r.id),
         }));
         return sendJson(res, 200, { matches });
+      }
+
+      // League schedule: GET /api/schedule?day=YYYY-MM-DD
+      if (method === 'GET' && pathname === '/api/schedule') {
+        const { day: todayIst, slot: currentSlot } = getIstDayAndSlot();
+        const reqDay = url.searchParams.get('day');
+        const day = reqDay && /^\d{4}-\d{2}-\d{2}$/.test(reqDay) ? reqDay : todayIst;
+        ensureDayFixturesInDb(db, day);
+        const rows = db
+          .prepare('SELECT * FROM fixtures WHERE day = ? ORDER BY slot ASC')
+          .all(day);
+        const fixtures = rows.map((r) => ({
+          id: r.id,
+          day: r.day,
+          slot: r.slot,
+          cycle: r.cycle,
+          teamA: r.team_a,
+          teamB: r.team_b,
+          teamAShort: r.team_a_short,
+          teamBShort: r.team_b_short,
+          venue: r.venue,
+          startTs: r.start_ts,
+          status: r.status,
+          resultText: r.result_text,
+          teamAScore: r.team_a_score,
+          teamBScore: r.team_b_score,
+          playerOfMatch: r.player_of_match,
+          tossText: r.toss_text,
+        }));
+        return sendJson(res, 200, { day, todayIst, currentSlot, fixtures });
+      }
+
+      // Fixture details: GET /api/fixtures/:cycle
+      const fixtureRoute = pathname.match(/^\/api\/fixtures\/(\d+)$/);
+      if (method === 'GET' && fixtureRoute) {
+        const cycle = Number(fixtureRoute[1]);
+        const fRow = db.prepare('SELECT * FROM fixtures WHERE cycle = ?').get(cycle);
+        if (!fRow) {
+          return sendJson(res, 404, { error: 'Fixture not found for cycle' });
+        }
+        let scorecard = null;
+        let keyMoments = [];
+        if (fRow.scorecard_json) {
+          try {
+            scorecard = JSON.parse(fRow.scorecard_json);
+          } catch {
+            scorecard = null;
+          }
+        }
+        if (fRow.key_moments_json) {
+          try {
+            keyMoments = JSON.parse(fRow.key_moments_json);
+          } catch {
+            keyMoments = [];
+          }
+        }
+        if (!scorecard) {
+          const demoMatch = resolveMatch(db, 'demo');
+          if (demoMatch && demoMatch.cycle === cycle) {
+            scorecard = getScorecard(db, demoMatch.id);
+          }
+        }
+        return sendJson(res, 200, {
+          fixture: {
+            id: fRow.id,
+            day: fRow.day,
+            slot: fRow.slot,
+            cycle: fRow.cycle,
+            teamA: fRow.team_a,
+            teamB: fRow.team_b,
+            teamAShort: fRow.team_a_short,
+            teamBShort: fRow.team_b_short,
+            venue: fRow.venue,
+            startTs: fRow.start_ts,
+            status: fRow.status,
+            resultText: fRow.result_text,
+            teamAScore: fRow.team_a_score,
+            teamBScore: fRow.team_b_score,
+            playerOfMatch: fRow.player_of_match,
+            tossText: fRow.toss_text,
+          },
+          scorecard,
+          keyMoments,
+        });
+      }
+
+      // League standings & franchises
+      if (method === 'GET' && pathname === '/api/league/table') {
+        return sendJson(res, 200, { table: getLeagueTable(db) });
+      }
+
+      if (method === 'GET' && pathname === '/api/league/teams') {
+        return sendJson(res, 200, { teams: FRANCHISES });
       }
 
       // Match-scoped routes (supports numeric ID or slug such as "demo")
@@ -295,7 +417,7 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
           if (!Number.isInteger(bRuns) || bRuns < 0 || bRuns > 6 || !Number.isInteger(ex) || ex < 0 || ex > 6 || !validExtras.includes(body.extraType)) {
             return sendJson(res, 400, { error: 'Invalid runs, extras, or extraType' });
           }
-          const result = recordBall(db, matchId, body, wsHub, aiOptions);
+          const result = recordBall(db, matchId, body, wsHub, aiOptions, pushManager);
           return sendJson(res, 201, result);
         }
 
@@ -420,6 +542,18 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
         // GET /api/matches/:id/scorecard
         if (method === 'GET' && sub === 'scorecard') {
           return sendJson(res, 200, { scorecard: getScorecard(db, matchId) });
+        }
+
+        // GET /api/matches/:id/insights (deterministic, cached 2s server-side)
+        if (method === 'GET' && sub === 'insights') {
+          const now = Date.now();
+          const cached = insightsCache.get(matchId);
+          if (cached && now - cached.ts < 2000) {
+            return sendJson(res, 200, { insights: cached.data, cached: true });
+          }
+          const insights = getMatchInsights(db, matchId);
+          insightsCache.set(matchId, { ts: now, data: insights });
+          return sendJson(res, 200, { insights, cached: false });
         }
 
         // GET /api/matches/:id/chat

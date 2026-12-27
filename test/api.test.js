@@ -277,7 +277,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     const wideRes = await reqJson('/api/matches/1/balls', {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ batsman: 'V. Kohli', bowler: 'M. Shami', batsmanRuns: 0, extras: 1, extraType: 'wide' }),
+      body: JSON.stringify({ batsman: 'Aarav Kulkarni', bowler: 'Zorawar Gill', batsmanRuns: 0, extras: 1, extraType: 'wide' }),
     });
     assert.equal(wideRes.status, 201);
     assert.equal(wideRes.body.match.overs, '1.0'); // Wide must NOT increment overs!
@@ -298,7 +298,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       const bRes = await reqJson('/api/matches/1/balls', {
         method: 'POST',
         headers: { Authorization: `Bearer ${adminToken}` },
-        body: JSON.stringify({ batsman: 'V. Kohli', bowler: 'M. Shami', batsmanRuns: 1, extras: 0 }),
+        body: JSON.stringify({ batsman: 'Aarav Kulkarni', bowler: 'Zorawar Gill', batsmanRuns: 1, extras: 0 }),
       });
       assert.equal(bRes.status, 201);
     }
@@ -328,7 +328,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     await reqJson('/api/matches/1/balls', {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ batsman: 'R. Sharma', bowler: 'J. Bumrah', batsmanRuns: 6, extras: 0 }),
+      body: JSON.stringify({ batsman: 'Devansh Rao', bowler: 'Nakul Bhasin', batsmanRuns: 6, extras: 0 }),
     });
 
     let liveBall = null;
@@ -403,7 +403,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     });
     assert.equal(topScorer.status, 200);
     assert.equal(topScorer.body.grounded, true);
-    assert.match(topScorer.body.answer, /R\. Sharma|V\. Kohli/);
+    assert.match(topScorer.body.answer, /Devansh Rao|Aarav Kulkarni/);
 
     const unknown = await reqJson('/api/matches/1/ask', {
       method: 'POST',
@@ -540,8 +540,8 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     assert.equal(scRes.status, 200);
     assert.ok(scRes.body.scorecard.innings.length >= 1);
     const inn1 = scRes.body.scorecard.innings[0];
-    assert.ok(inn1.batting.some((b) => b.name === 'R. Sharma' && b.runs >= 11));
-    assert.ok(inn1.bowling.some((bw) => bw.name === 'J. Bumrah'));
+    assert.ok(inn1.batting.some((b) => b.name === 'Devansh Rao' && b.runs >= 11));
+    assert.ok(inn1.bowling.some((bw) => bw.name === 'Nakul Bhasin'));
 
     // Ask rate limit (15 / 60s per IP) using distinct X-Forwarded-For header
     for (let i = 0; i < 15; i++) {
@@ -603,11 +603,12 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       assert.equal(loopApp.simulator.isRunning(1), true);
       loopApp.simulator.stop(1);
 
+      const beforeMatch = loopApp.db.prepare('SELECT cycle FROM matches WHERE id = 1').get();
       const beforeBalls = loopApp.db.prepare('SELECT COUNT(*) AS cnt, MAX(seq) AS maxSeq FROM balls WHERE match_id = 1').get();
       startNextMatchCycle(loopApp.db, 1, loopApp.wsHub);
       const stepped = loopApp.simulator.step(1);
 
-      assert.equal(stepped.match.cycle, 2);
+      assert.equal(stepped.match.cycle, beforeMatch.cycle + 1);
       assert.equal(stepped.ball.seq, beforeBalls.maxSeq + 1);
       const afterCount = loopApp.db.prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = 1').get().cnt;
       assert.equal(afterCount, beforeBalls.cnt + 1);
@@ -656,7 +657,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
         await fetch(`${url1}/api/matches/demo/balls`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
-          body: JSON.stringify({ batsman: 'V. Kohli', bowler: 'J. Bumrah', batsmanRuns: 0, isWicket: true, wicketType: 'bowled' }),
+          body: JSON.stringify({ batsman: 'Aarav Kulkarni', bowler: 'Nakul Bhasin', batsmanRuns: 0, isWicket: true, wicketType: 'bowled' }),
         });
       }
       await new Promise((r) => setTimeout(r, 80));
@@ -676,7 +677,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       await fetch(`${url1}/api/matches/demo/balls`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
-        body: JSON.stringify({ batsman: 'S. Gill', bowler: 'M. Shami', batsmanRuns: 2, extras: 0 }),
+        body: JSON.stringify({ batsman: 'Yashwin Shetty', bowler: 'Zorawar Gill', batsmanRuns: 2, extras: 0 }),
       });
 
       // Cycle 2 Ask the Match must report 2 runs, NOT Cycle 1 totals!
@@ -687,7 +688,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       }).then((r) => r.json());
       assert.equal(askC2.grounded, true);
       assert.match(askC2.answer, /2\/0/);
-      assert.match(askC2.answer, /S\. Gill/);
+      assert.match(askC2.answer, /Yashwin Shetty/);
 
       // Fan can predict Over 2 again in Cycle 2
       const c2Pred = await fetch(`${url1}/api/matches/demo/predictions`, {
@@ -733,7 +734,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
         const postRes = await reqJson('/api/matches/demo/balls', {
           method: 'POST',
           headers: { Authorization: `Bearer ${adminToken}` },
-          body: JSON.stringify({ batsman: 'V. Kohli', bowler: 'J. Bumrah', batsmanRuns: 1 }),
+          body: JSON.stringify({ batsman: 'Aarav Kulkarni', bowler: 'Nakul Bhasin', batsmanRuns: 1 }),
         });
         assert.equal(postRes.status, 201);
         const expectedSeq = postRes.body.ball.seq;
@@ -760,7 +761,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
         await reqJson('/api/matches/demo/balls', {
           method: 'POST',
           headers: { Authorization: `Bearer ${adminToken}` },
-          body: JSON.stringify({ batsman: 'R. Sharma', bowler: 'M. Shami', batsmanRuns: 4 }),
+          body: JSON.stringify({ batsman: 'Devansh Rao', bowler: 'Zorawar Gill', batsmanRuns: 4 }),
         });
       }
 

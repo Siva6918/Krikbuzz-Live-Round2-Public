@@ -2,12 +2,12 @@ const crypto = require('node:crypto');
 
 const TOKEN_SECRET =
   process.env.AUTH_SECRET ||
-  (() => {
-    if (process.env.NODE_ENV === 'production') {
-      console.warn('AUTH_SECRET is not set in production; using an ephemeral per-process secret.');
-    }
-    return crypto.randomBytes(32).toString('hex');
-  })();
+  (process.env.NODE_ENV === 'production'
+    ? (() => {
+        console.warn('AUTH_SECRET is not set in production; using an ephemeral per-process secret.');
+        return crypto.randomBytes(32).toString('hex');
+      })()
+    : 'krikbuzz-live-local-dev-secret-2026');
 const TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 function base64UrlEncode(input) {

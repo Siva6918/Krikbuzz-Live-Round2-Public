@@ -75,6 +75,14 @@ function parseFrames(buffer) {
 }
 
 function formatBallRow(row) {
+  let commentaryLines = null;
+  if (row.commentary_lines) {
+    try {
+      commentaryLines = JSON.parse(row.commentary_lines);
+    } catch {
+      commentaryLines = null;
+    }
+  }
   return {
     id: row.id,
     matchId: row.match_id,
@@ -84,7 +92,9 @@ function formatBallRow(row) {
     over: row.over_num,
     ballInOver: row.ball_in_over,
     batsman: row.batsman,
+    nonStriker: row.non_striker || null,
     bowler: row.bowler,
+    fielder: row.fielder || null,
     runs: row.runs,
     batsmanRuns: row.batsman_runs,
     extras: row.extras,
@@ -93,7 +103,13 @@ function formatBallRow(row) {
     isWicket: Boolean(row.is_wicket),
     wicketType: row.wicket_type,
     dismissedBatsman: row.dismissed_batsman,
+    shotDirection: row.shot_direction || null,
+    deliveryLine: row.delivery_line || null,
+    deliveryLength: row.delivery_length || null,
+    isFreeHit: Boolean(row.is_free_hit),
     commentary: row.commentary,
+    commentaryLines: commentaryLines || [row.commentary],
+    overSummary: row.over_summary || null,
     createdAt: row.created_at,
   };
 }

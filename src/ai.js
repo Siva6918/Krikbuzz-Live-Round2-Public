@@ -10,11 +10,44 @@ const FLOW_HOURLY_QUOTAS = {
   summary: Number(process.env.AI_SUMMARY_HOURLY_QUOTA) || 20,
 };
 
+// Per-flow model overrides (each Gemini/Gemma model has its own free-tier quota).
+const FLOW_MODELS = {
+  commentary: process.env.GEMINI_MODEL_COMMENTARY || null,
+  commentary_batch: process.env.GEMINI_MODEL_COMMENTARY || null,
+  moderation: process.env.GEMINI_MODEL_MODERATION || null,
+  ask: process.env.GEMINI_MODEL_ASK || null,
+  summary: process.env.GEMINI_MODEL_SUMMARY || null,
+};
+
+function modelForFlow(flow, explicitModel) {
+  return explicitModel || FLOW_MODELS[flow] || DEFAULT_GEMINI_MODEL;
+}
+
+// Over-batched commentary has its own call budget, separate from the global pool,
+// because it normally runs on a different (higher-quota) model such as Gemma.
+const BATCH_HOURLY_QUOTA = Number(process.env.AI_COMMENTARY_BATCH_HOURLY_QUOTA) || 300;
+const BATCH_DAILY_QUOTA = Number(process.env.AI_COMMENTARY_BATCH_DAILY_QUOTA) || 5500;
+const batchHourlyTimestamps = [];
+const batchDailyTimestamps = [];
+
+function checkAndConsumeBatchQuota(options = {}) {
+  const hourly = Number(options.batchHourlyQuota ?? BATCH_HOURLY_QUOTA);
+  const daily = Number(options.batchDailyQuota ?? BATCH_DAILY_QUOTA);
+  const now = Date.now();
+  while (batchHourlyTimestamps.length && now - batchHourlyTimestamps[0] >= 3_600_000) batchHourlyTimestamps.shift();
+  while (batchDailyTimestamps.length && now - batchDailyTimestamps[0] >= 86_400_000) batchDailyTimestamps.shift();
+  if (batchHourlyTimestamps.length >= hourly || batchDailyTimestamps.length >= daily) return false;
+  batchHourlyTimestamps.push(now);
+  batchDailyTimestamps.push(now);
+  return true;
+}
+
 let lastDiagnostic = null;
 const flowCallTimestamps = new Map();
 const aiDailyTimestamps = [];
 
 function checkAndConsumeAiQuota(flow = 'ask', options = {}) {
+  if (flow === 'commentary_batch') return checkAndConsumeBatchQuota(options);
   const globalHourlyLimit = Number(options.hourlyQuota ?? DEFAULT_AI_HOURLY_QUOTA);
   const flowLimit = Number(options.flowHourlyQuota ?? FLOW_HOURLY_QUOTAS[flow] ?? globalHourlyLimit);
   const effectiveHourly = Math.min(globalHourlyLimit, flowLimit);
@@ -166,7 +199,7 @@ async function callGemini(prompt, options = {}) {
   const timer = setTimeout(() => controller.abort(new Error('Gemini request timed out')), timeoutMs);
 
   try {
-    const res = await fetchImpl(getGeminiEndpoint(options.model), {
+    const res = await fetchImpl(getGeminiEndpoint(modelForFlow(flow, options.model)), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -264,7 +297,7 @@ async function moderateChat(text, options = {}) {
   ].join('\n');
 
   const started = Date.now();
-  const model = options.model || DEFAULT_GEMINI_MODEL;
+  const model = modelForFlow('moderation', options.model);
   try {
     const raw = await callGemini(prompt, {
       ...options,
@@ -397,6 +430,86 @@ async function generateBallCommentaryGemini(ball, options = {}) {
     throw new Error('Commentary invented a four');
   }
   return oneLine;
+}
+
+
+// ---------------------------------------------------------------------------
+// Over-batched AI commentary: ONE model call writes a line for every delivery of
+// an over. The model never sees player names or scores: it is given only the
+// outcome of each delivery and must use the tokens [BATTER] / [BOWLER], which the
+// server replaces with the real names. This keeps lines grounded and lets one
+// request per over cover every ball within free-tier limits.
+// ---------------------------------------------------------------------------
+const RUN_WORDS = { 1: 'single', 2: 'two runs', 3: 'three runs' };
+
+function describeOutcome(o) {
+  if (o.isWicket) return `WICKET (${o.wicketType || 'out'})`;
+  if (o.extraType === 'wide') return 'wide ball, extra run conceded';
+  if (o.extraType === 'noball') return o.batsmanRuns > 0 ? 'no-ball, struck for runs' : 'no-ball';
+  if (o.batsmanRuns === 6) return 'SIX';
+  if (o.batsmanRuns === 4) return 'FOUR';
+  if (o.batsmanRuns === 0) return 'dot ball, no run';
+  return RUN_WORDS[o.batsmanRuns] || 'runs scored';
+}
+
+function validateOverLine(line, outcome) {
+  if (typeof line !== 'string') return null;
+  const text = line.replace(/[\r\n]+/g, ' ').trim();
+  if (!text || text.length > 160) return null;
+  if (!/\[(BATTER|BOWLER)\]/.test(text)) return null;
+  if (/[\[\]]/.test(text.replace(/\[(BATTER|BOWLER)\]/g, ''))) return null; // unknown tokens
+  if (/\d/.test(text)) return null; // never invent numbers
+  const isSix = !outcome.isWicket && outcome.batsmanRuns === 6;
+  const isFour = !outcome.isWicket && outcome.batsmanRuns === 4;
+  if (outcome.isWicket) {
+    if (!/(wicket|out|dismiss|bowled|caught|lbw|gone|departs|stumped|walks)/i.test(text)) return null;
+  } else {
+    if (/\b(wicket|dismissed|lbw|caught|stumped)\b/i.test(text)) return null;
+    if (!isSix && /\bsix\b/i.test(text)) return null;
+    if (!isFour && /\bfour\b/i.test(text)) return null;
+    if (isSix && !/(\bsix\b|maximum|stands|rope|roof|sail)/i.test(text)) return null;
+    if (isFour && !/(\bfour\b|boundary|fence|rope)/i.test(text)) return null;
+  }
+  return text;
+}
+
+function parseOverLines(raw, outcomes) {
+  const lines = new Array(outcomes.length).fill(null);
+  for (const row of String(raw || '').split(/\r?\n/)) {
+    const m = row.match(/^\s*(\d{1,2})\s*[|:.)\-]\s*(.+?)\s*$/);
+    if (!m) continue;
+    const idx = Number(m[1]) - 1;
+    if (idx < 0 || idx >= outcomes.length || lines[idx]) continue;
+    lines[idx] = validateOverLine(m[2], outcomes[idx]);
+  }
+  return lines;
+}
+
+async function generateOverCommentaryGemini(outcomes, options = {}) {
+  const n = outcomes.length;
+  const prompt = [
+    'You are a lively cricket commentator.',
+    `Write one commentary line for each of the ${n} numbered deliveries below.`,
+    'Rules: max 130 characters per line; no digits; no emojis; no hashtags.',
+    'Refer to the players ONLY with the exact tokens [BATTER] and [BOWLER]; every line must use at least one of them.',
+    'Use only the outcome given. Never invent scores, players, teams, crowd details or other events.',
+    `Reply with exactly ${n} lines formatted as "<number>|<line>" and nothing else.`,
+    'DELIVERIES:',
+    ...outcomes.map((o, i) => `${i + 1}|${describeOutcome(o)}`),
+  ].join('\n');
+
+  const raw = await callGemini(prompt, {
+    ...options,
+    flow: 'commentary_batch',
+    maxOutputTokens: 60 * n + 60,
+    temperature: 0.7,
+  });
+  return parseOverLines(raw, outcomes);
+}
+
+function renderAiLine(line, ctx) {
+  const label = `${Math.max(0, ctx.over - 1)}.${ctx.ballInOver}`;
+  return `${label}: ${line.replaceAll('[BATTER]', ctx.batsman).replaceAll('[BOWLER]', ctx.bowler)}`;
 }
 
 function formatOvers(legalBalls) {
@@ -882,7 +995,7 @@ async function answerMatchQuestion(db, matchId, question, options = {}) {
   ].join('\n');
 
   const started = Date.now();
-  const model = options.model || DEFAULT_GEMINI_MODEL;
+  const model = modelForFlow('ask', options.model);
   try {
     const raw = await callGemini(prompt, {
       ...options,
@@ -1022,7 +1135,7 @@ async function generateInningsSummary(db, matchId, cycle, innings, options = {})
   ].join('\n');
 
   const started = Date.now();
-  const model = options.model || DEFAULT_GEMINI_MODEL;
+  const model = modelForFlow('summary', options.model);
   try {
     const raw = await callGemini(prompt, {
       ...options,
@@ -1063,6 +1176,11 @@ async function generateInningsSummary(db, matchId, cycle, innings, options = {})
 }
 
 module.exports = {
+  generateOverCommentaryGemini,
+  parseOverLines,
+  describeOutcome,
+  renderAiLine,
+  modelForFlow,
   DEFAULT_GEMINI_MODEL,
   getAiStatus,
   sanitizeDiagnosticReason,

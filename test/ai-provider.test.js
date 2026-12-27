@@ -107,7 +107,7 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
                     {
                       text: JSON.stringify({
                         grounded: true,
-                        answer: 'Mocked Gemini grounded answer: R. Sharma and V. Kohli are in MATCH_DATA.',
+                        answer: 'Mocked Gemini grounded answer: Aarav Kulkarni and Devansh Rao are in MATCH_DATA.',
                       }),
                     },
                   ],

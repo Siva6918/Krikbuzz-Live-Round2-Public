@@ -18,3 +18,13 @@
 ## Provider Status
 - **Local / Default**: No external AI key is required; deterministic data-grounded local engines run by default and are disclosed via `GET /api/ai/status` and in the UI.
 - **Quota & Cost Protection**: `AI_HOURLY_QUOTA` (`200`), `AI_DAILY_QUOTA` (`1000`), and per-flow hourly caps (`AI_COMMENTARY_HOURLY_QUOTA=40`, `AI_ASK_HOURLY_QUOTA=80`, `AI_MODERATION_HOURLY_QUOTA=60`, `AI_SUMMARY_HOURLY_QUOTA=20`) ensure commentary never starves Ask, moderation, or summaries.
+
+## Over-batched commentary and per-flow models
+- Commentary uses one call per over on a high-quota model (`GEMINI_MODEL_COMMENTARY`), with its own call budget (`AI_COMMENTARY_BATCH_*`). Moderation, Ask and summaries can use other models, each with its own free-tier quota.
+- Guardrails: the prompt carries outcomes only; lines must use `[BATTER]`/`[BOWLER]` tokens, no digits, no unknown names, and must agree with the outcome (a dot ball cannot say "six"). Anything else falls back to the deterministic local line.
+
+
+## League Commentary Bank & AI Guardrails (`league-and-ui`)
+
+- **Template-First 2–3 Line Commentary (`src/commentary-bank.js`)**: Deterministic seeded templates (8+ variants per event type) generate Cricbuzz-style event, shot/delivery detail, and match-context lines at zero API cost.
+- **Optional Over-Batched Gemini Upgrade**: Reuses `generateOverCommentaryGemini` when `GEMINI_API_KEY` is configured and within free-tier hourly quota; strict validation rejects invented digits, unknown player names, or outcome contradictions and falls back to the commentary bank.
