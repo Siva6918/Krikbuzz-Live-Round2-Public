@@ -5,9 +5,10 @@
   "start_url": "/?tab=live",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait-primary",
-  "background_color": "#070b12",
-  "theme_color": "#10b981",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#e0f2fe",
+  "theme_color": "#0ea5e9",
   "icons": [
     {
       "src": "/icons/icon-192.png",

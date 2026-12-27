@@ -54,12 +54,15 @@
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100%;
   min-height: 100%;
+  min-height: 100dvh;
   background: linear-gradient(160deg, var(--bg-sky-top) 0%, var(--bg-sky-mid) 48%, var(--bg-sky-deep) 100%);
   color: var(--text-primary);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 .hidden { display: none !important; }
@@ -1079,12 +1082,13 @@ html.low-end-device .pulse-dot { animation: none !important; }
 }
 
 @media (max-width: 400px) {
-  .vs-crest { width: 36px; height: 36px; }
-  .vs-emblem svg { width: 34px; height: 34px; }
-  .vs-scoreboard-row .giant-score { font-size: 1.48rem; }
+  .vs-crest { width: 34px; height: 34px; }
+  .vs-emblem svg { width: 32px; height: 32px; }
+  .vs-scoreboard-row .giant-score { font-size: 1.28rem; white-space: nowrap; }
+  .vs-opp-score { font-size: 1.02rem; white-space: nowrap; }
   .dual-batter-grid { gap: 6px; }
-  .slot-avatar { width: 36px; height: 36px; padding: 0; }
-  .slot-avatar-sm { width: 34px; height: 34px; }
+  .slot-avatar { width: 34px; height: 34px; padding: 0; }
+  .slot-avatar-sm { width: 32px; height: 32px; }
 }
 
 /* Sky-Blue Harmonized Palette Enhancements (3D Stadium Backdrop Unchanged) */
@@ -1189,6 +1193,62 @@ html.low-end-device .pulse-dot { animation: none !important; }
   background: rgba(14, 165, 233, 0.22);
   border-color: var(--accent-sky);
   color: var(--accent-cyan);
+}
+
+/* Mobile-first standalone PWA & compact navbar polish */
+.mini-bar {
+  padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+}
+.bottom-nav {
+  width: 100%;
+  max-width: 100%;
+  padding: 6px 4px calc(8px + env(safe-area-inset-bottom));
+  box-shadow: 0 -8px 24px rgba(7, 52, 92, 0.12);
+}
+.nav-tab {
+  min-height: 50px;
+  padding: 4px 2px;
+  gap: 3px;
+  font-size: 0.72rem;
+}
+.nav-ico { width: 20px; height: 20px; }
+
+@media (max-width: 480px) {
+  .mini-bar {
+    gap: 6px;
+    padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+  }
+  .mini-bar-left { gap: 6px; }
+  .mini-match-text { font-size: 0.84rem; }
+  .mini-bar-actions { gap: 5px; }
+  .mini-bar .icon-btn {
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0;
+  }
+  .mini-bar .pill-btn {
+    min-height: 36px;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 0.76rem;
+  }
+  #hapticToggleBtn { display: none; }
+  .app-shell {
+    width: 100%;
+    max-width: 100%;
+    padding: 10px 10px calc(88px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (display-mode: standalone) {
+  .app-shell {
+    width: 100%;
+    padding-bottom: calc(92px + env(safe-area-inset-bottom));
+  }
+  .mini-bar {
+    padding-top: calc(10px + env(safe-area-inset-top));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
