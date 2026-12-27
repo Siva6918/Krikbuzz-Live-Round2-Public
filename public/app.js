@@ -913,6 +913,63 @@ function renderChat() {
   box.scrollTop = box.scrollHeight;
 }
 
+function setAlertStatus(message) {
+  const el = $('alertStatusMsg');
+  el.setAttribute('role', 'status');
+  el.setAttribute('aria-live', 'polite');
+  el.textContent = message;
+}
+
+function vapidKeyBytes(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=');
+  return Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0));
+}
+
+async function enableMatchAlerts() {
+  if (!state.user || !state.token) {
+    setAlertStatus('Sign in before enabling alerts.');
+    return;
+  }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    setAlertStatus('Browser push is unavailable on this device.');
+    return;
+  }
+  const topics = Array.from(document.querySelectorAll('#alertSheet input[name="topic"]:checked'), (el) => el.value);
+  if (!topics.length) { setAlertStatus('Select at least one alert topic.'); return; }
+  $('alertEnableBtn').disabled = true;
+  let created = null;
+  try {
+    // Permission must start during an explicit user gesture, not page load.
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') { setAlertStatus('Notification permission was not granted.'); return; }
+    const config = await apiFetch('/api/push/public-key');
+    if (!config.enabled || !config.publicKey) { setAlertStatus('Match alerts are not available on this server yet.'); return; }
+    const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((_, reject) => setTimeout(() => reject(new Error('Service worker not ready. Reload and retry.')), 10000))]);
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) { sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: vapidKeyBytes(config.publicKey)}); created = sub; }
+    await apiFetch('/api/push/subscribe', {method: 'POST', body: JSON.stringify({subscription: sub.toJSON(), topics})});
+    created = null;
+    setAlertStatus('Match alerts enabled on this device.');
+  } catch (err) {
+    if (created) await created.unsubscribe().catch(() => {});
+    setAlertStatus(err.message || 'Unable to enable alerts. Try again.');
+  } finally { $('alertEnableBtn').disabled = false; }
+}
+
+async function disableMatchAlerts() {
+  $('alertDisableBtn').disabled = true;
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) { setAlertStatus('No alerts on this device.'); return; }
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = await reg?.pushManager.getSubscription();
+    if (!sub) { setAlertStatus('Alerts are already off.'); return; }
+    if (state.token) await apiFetch('/api/push/unsubscribe', {method: 'POST', body: JSON.stringify({endpoint: sub.endpoint})});
+    await sub.unsubscribe();
+    setAlertStatus('Match alerts turned off.');
+  } catch (err) { setAlertStatus(err.message || 'Unable to turn off alerts.'); }
+  finally { $('alertDisableBtn').disabled = false; }
+}
+
 function setupEvents() {
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -1169,6 +1226,8 @@ function setupEvents() {
   // Alerts
   $('alertSettingsBtn').addEventListener('click', () => $('alertSheet').classList.remove('hidden'));
   $('alertCloseBtn').addEventListener('click', () => $('alertSheet').classList.add('hidden'));
+  $('alertEnableBtn').addEventListener('click', enableMatchAlerts);
+  $('alertDisableBtn').addEventListener('click', disableMatchAlerts);
 
   // Subtle 3D perspective parallax on realistic stadium backdrop
   if (!isLowEndDevice() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
