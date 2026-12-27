@@ -1,6 +1,11 @@
 const crypto = require('node:crypto');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const REPLAY_BATCH_SIZE = 150;
+const MAX_REPLAY_BALLS = Math.max(100, Number(process.env.WS_MAX_REPLAY_BALLS) || 2000);
+const SLOW_CLIENT_BUFFER_CAP = 8 * 1024 * 1024; // 8 MB
+const MAX_PENDING_QUEUE = 4000;
 
 function encodeFrame(opcode, dataBuffer) {
   const payload = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(String(dataBuffer), 'utf8');
@@ -24,6 +29,10 @@ function encodeFrame(opcode, dataBuffer) {
   }
 
   return Buffer.concat([header, payload]);
+}
+
+function encodeJsonFrame(obj) {
+  return encodeFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'));
 }
 
 function parseFrames(buffer) {
@@ -114,28 +123,138 @@ function formatBallRow(row) {
   };
 }
 
+function waitForDrain(socket) {
+  return new Promise((resolve) => {
+    if (socket.destroyed || !socket.writable) {
+      resolve(false);
+      return;
+    }
+    const cleanup = () => {
+      socket.removeListener('drain', onDrain);
+      socket.removeListener('close', onDone);
+      socket.removeListener('error', onDone);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve(!socket.destroyed && socket.writable);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve(false);
+    };
+    socket.once('drain', onDrain);
+    socket.once('close', onDone);
+    socket.once('error', onDone);
+  });
+}
+
+function yieldEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 class WebSocketHub {
-  constructor(db) {
+  constructor(db, options = {}) {
     this.db = db;
+    this.maxReplayBalls = Math.max(100, Number(options.maxReplayBalls) || MAX_REPLAY_BALLS);
+    this.replayBatchSize = Math.max(10, Math.min(200, Number(options.replayBatchSize) || REPLAY_BATCH_SIZE));
     this.clientsByMatch = new Map(); // matchId -> Set<client>
+
+    // Prepared statements reused across async replay steps
+    this.replayStmt = this.db.prepare(
+      'SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+    );
+    this.headSeqStmt = this.db.prepare(
+      'SELECT COALESCE(MAX(seq), 0) AS headSeq FROM balls WHERE match_id = ?'
+    );
+
+    // Track event-loop delay and log p99 once per minute
+    this.eld = monitorEventLoopDelay({ resolution: 20 });
+    this.eld.enable();
+    this.eldLogInterval = setInterval(() => {
+      try {
+        const p99Ms = Number((this.eld.percentile(99) / 1e6).toFixed(2));
+        const maxMs = Number((this.eld.max / 1e6).toFixed(2));
+        if (process.env.NODE_ENV !== 'test') {
+          let totalClients = 0;
+          for (const set of this.clientsByMatch.values()) totalClients += set.size;
+          console.log(`[ws] event-loop delay p99=${p99Ms}ms max=${maxMs}ms clients=${totalClients}`);
+        }
+        this.eld.reset();
+      } catch {
+        // ignore telemetry errors
+      }
+    }, 60_000);
+    this.eldLogInterval.unref();
+
     this.heartbeatInterval = setInterval(() => {
+      const pingFrame = encodeFrame(0x9, Buffer.alloc(0));
       for (const clients of this.clientsByMatch.values()) {
         for (const client of clients) {
           if (!client.alive) {
-            this.removeClient(client);
-            client.socket.destroy();
+            this.closeClientGracefully(client, 'heartbeat_timeout');
             continue;
           }
           client.alive = false;
-          try {
-            client.socket.write(encodeFrame(0x9, Buffer.alloc(0)));
-          } catch {
-            this.removeClient(client);
-          }
+          this.writeFrame(client, pingFrame);
         }
       }
-    }, 25000);
+    }, 25_000);
     this.heartbeatInterval.unref();
+  }
+
+  getEventLoopStats() {
+    return {
+      p99Ms: Number((this.eld.percentile(99) / 1e6).toFixed(2)),
+      maxMs: Number((this.eld.max / 1e6).toFixed(2)),
+      meanMs: Number((this.eld.mean / 1e6).toFixed(2)),
+    };
+  }
+
+  getHeadSeq(matchId) {
+    try {
+      const row = this.db.prepare('SELECT last_seq FROM match_sequences WHERE match_id = ?').get(matchId);
+      if (row && Number.isFinite(row.last_seq)) return row.last_seq;
+    } catch {
+      // fall through to balls query if table unavailable in legacy mock
+    }
+    const ballRow = this.headSeqStmt.get(matchId);
+    return ballRow ? ballRow.headSeq : 0;
+  }
+
+  closeClientGracefully(client, reason = '') {
+    this.removeClient(client);
+    if (client.socket.destroyed) return;
+    try {
+      const payload = reason ? Buffer.from(reason.slice(0, 80), 'utf8') : Buffer.alloc(0);
+      if (client.socket.writable && client.socket.writableLength < SLOW_CLIENT_BUFFER_CAP * 2) {
+        const closePayload = Buffer.concat([Buffer.from([0x03, 0xe8]), payload]); // 1000 Normal/Policy
+        client.socket.end(encodeFrame(0x8, closePayload));
+        setTimeout(() => {
+          if (!client.socket.destroyed) client.socket.destroy();
+        }, 500).unref();
+      } else {
+        client.socket.destroy();
+      }
+    } catch {
+      client.socket.destroy();
+    }
+  }
+
+  writeFrame(client, frame) {
+    if (client.socket.destroyed || !client.socket.writable) {
+      this.removeClient(client);
+      return false;
+    }
+    if (client.socket.writableLength > SLOW_CLIENT_BUFFER_CAP) {
+      this.closeClientGracefully(client, 'slow_client');
+      return false;
+    }
+    try {
+      return client.socket.write(frame);
+    } catch {
+      this.removeClient(client);
+      return false;
+    }
   }
 
   handleUpgrade(req, socket) {
@@ -190,15 +309,19 @@ class WebSocketHub {
       lastSentSeq: since,
       alive: true,
       buffer: Buffer.alloc(0),
+      state: 'replaying', // 'replaying' -> 'live'
+      pendingQueue: [],
+      replayGen: 0,
     };
 
-    // Synchronously replay all missed balls in order before registering for live fan-out
-    this.replayBalls(client, since);
-
+    // Register BEFORE async replay starts so live broadcasts arriving during replay
+    // are safely buffered in client.pendingQueue (never dropped or reordered).
     if (!this.clientsByMatch.has(matchId)) {
       this.clientsByMatch.set(matchId, new Set());
     }
     this.clientsByMatch.get(matchId).add(client);
+
+    this.replayBallsAsync(client, since);
 
     socket.on('data', (chunk) => {
       client.buffer = Buffer.concat([client.buffer, chunk]);
@@ -207,33 +330,21 @@ class WebSocketHub {
 
       for (const frame of frames) {
         if (frame.opcode === 0x8) {
-          // Close
-          try {
-            socket.write(encodeFrame(0x8, Buffer.alloc(0)));
-          } catch {
-            // ignore
-          }
-          this.removeClient(client);
-          socket.end();
+          this.closeClientGracefully(client, '');
           return;
         }
         if (frame.opcode === 0x9) {
-          // Ping -> Pong
-          try {
-            socket.write(encodeFrame(0xa, frame.payload));
-          } catch {
-            this.removeClient(client);
-          }
+          this.writeFrame(client, encodeFrame(0xa, frame.payload));
         } else if (frame.opcode === 0xa) {
-          // Pong
           client.alive = true;
         } else if (frame.opcode === 0x1) {
-          // Text frame: allow client to send { type: "sync", since } or { type: "ping" }
           client.alive = true;
           try {
             const msg = JSON.parse(frame.payload.toString('utf8'));
             if (msg && msg.type === 'sync' && Number.isFinite(Number(msg.since))) {
-              this.replayBalls(client, Math.max(0, Math.floor(Number(msg.since))));
+              const targetSince = Math.max(0, Math.floor(Number(msg.since)));
+              client.lastSentSeq = targetSince;
+              this.replayBallsAsync(client, targetSince);
             }
           } catch {
             // ignore malformed client JSON
@@ -246,61 +357,139 @@ class WebSocketHub {
     socket.on('error', () => this.removeClient(client));
   }
 
-  replayBalls(client, sinceSeq) {
-    const BATCH_SIZE = 200;
+  async replayBallsAsync(client, sinceSeq) {
+    const gen = ++client.replayGen;
+    client.state = 'replaying';
     let cursor = sinceSeq;
-    const stmt = this.db.prepare(
-      'SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
-    );
-    while (!client.socket.destroyed) {
-      const rows = stmt.all(client.matchId, cursor, BATCH_SIZE);
-      if (rows.length === 0) break;
-      for (const row of rows) {
-        const ball = formatBallRow(row);
-        this.sendBallToClient(client, ball);
-        cursor = ball.seq;
-      }
-      if (rows.length < BATCH_SIZE) break;
-    }
-  }
+    let replayedCount = 0;
 
-  sendBallToClient(client, ball) {
-    if (ball.seq <= client.lastSentSeq) return;
-    client.lastSentSeq = ball.seq;
-    this.sendJson(client, { type: 'ball', ...ball });
-  }
-
-  sendJson(client, obj) {
-    if (client.socket.destroyed) {
-      this.removeClient(client);
-      return;
-    }
-    // Backpressure guard for slow clients (2 MB buffer cap)
-    if (client.socket.writableLength > 2 * 1024 * 1024) {
-      this.removeClient(client);
-      client.socket.destroy();
-      return;
-    }
     try {
-      client.socket.write(encodeFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')));
+      while (!client.socket.destroyed && client.replayGen === gen) {
+        const remainingCap = this.maxReplayBalls - replayedCount;
+        if (remainingCap <= 0) break;
+
+        const batchLimit = Math.min(this.replayBatchSize, remainingCap);
+        let rows;
+        try {
+          rows = this.replayStmt.all(client.matchId, cursor, batchLimit);
+        } catch {
+          // DB closed during shutdown
+          this.removeClient(client);
+          return;
+        }
+        if (rows.length === 0) break;
+
+        for (const row of rows) {
+          if (client.socket.destroyed || client.replayGen !== gen) return;
+          const ball = formatBallRow(row);
+          if (ball.seq <= client.lastSentSeq) {
+            cursor = Math.max(cursor, ball.seq);
+            continue;
+          }
+          const frame = encodeJsonFrame({ type: 'ball', ...ball, sentAt: Date.now() });
+          const ok = this.writeFrame(client, frame);
+          client.lastSentSeq = ball.seq;
+          cursor = ball.seq;
+          replayedCount += 1;
+          if (!ok) {
+            if (client.socket.destroyed) return;
+            const drained = await waitForDrain(client.socket);
+            if (!drained || client.replayGen !== gen) return;
+          }
+        }
+
+        if (rows.length < batchLimit) break;
+        await yieldEventLoop();
+      }
+
+      if (client.socket.destroyed || client.replayGen !== gen) return;
+
+      // Check if catch-up hit maxReplayBalls while more historical balls remain
+      let headSeq = cursor;
+      try {
+        headSeq = this.getHeadSeq(client.matchId);
+      } catch {
+        // ignore if DB closed
+      }
+      if (replayedCount >= this.maxReplayBalls && cursor < headSeq) {
+        const limitedFrame = encodeJsonFrame({
+          type: 'replay_limited',
+          nextSince: cursor,
+          headSeq,
+          replayed: replayedCount,
+        });
+        const ok = this.writeFrame(client, limitedFrame);
+        if (!ok && !client.socket.destroyed) {
+          const drained = await waitForDrain(client.socket);
+          if (!drained || client.replayGen !== gen) return;
+        }
+      }
+
+      // Flush ordered pending queue accumulated during replay, skipping any ball <= lastSentSeq
+      while (client.pendingQueue.length > 0 && !client.socket.destroyed && client.replayGen === gen) {
+        const entry = client.pendingQueue.shift();
+        if (entry.type === 'ball') {
+          if (entry.seq <= client.lastSentSeq) continue;
+          client.lastSentSeq = entry.seq;
+        }
+        const ok = this.writeFrame(client, entry.frame);
+        if (!ok && !client.socket.destroyed) {
+          const drained = await waitForDrain(client.socket);
+          if (!drained || client.replayGen !== gen) return;
+        }
+      }
+
+      if (client.replayGen === gen && !client.socket.destroyed) {
+        client.state = 'live';
+      }
     } catch {
       this.removeClient(client);
     }
   }
 
+  enqueueOrSend(client, entry) {
+    if (client.socket.destroyed) {
+      this.removeClient(client);
+      return;
+    }
+    if (client.state === 'replaying') {
+      if (client.pendingQueue.length >= MAX_PENDING_QUEUE) {
+        this.closeClientGracefully(client, 'pending_queue_overflow');
+        return;
+      }
+      client.pendingQueue.push(entry);
+      return;
+    }
+    if (entry.type === 'ball') {
+      if (entry.seq <= client.lastSentSeq) return;
+      client.lastSentSeq = entry.seq;
+    }
+    this.writeFrame(client, entry.frame);
+  }
+
   broadcastBall(matchId, ball) {
     const clients = this.clientsByMatch.get(matchId);
-    if (!clients) return;
+    if (!clients || clients.size === 0) return;
+    // Serialize and encode ONCE per ball, sharing the same Buffer across all clients
+    const frame = encodeJsonFrame({
+      type: 'ball',
+      ...ball,
+      sentAt: ball.sentAt || Date.now(),
+    });
+    const entry = { type: 'ball', seq: ball.seq, frame };
     for (const client of clients) {
-      this.sendBallToClient(client, ball);
+      this.enqueueOrSend(client, entry);
     }
   }
 
   broadcastEvent(matchId, eventObj) {
     const clients = this.clientsByMatch.get(matchId);
-    if (!clients) return;
+    if (!clients || clients.size === 0) return;
+    // Serialize and encode ONCE per event, sharing the same Buffer across all clients
+    const frame = encodeJsonFrame(eventObj);
+    const entry = { type: 'event', seq: 0, frame };
     for (const client of clients) {
-      this.sendJson(client, eventObj);
+      this.enqueueOrSend(client, entry);
     }
   }
 
@@ -316,6 +505,12 @@ class WebSocketHub {
 
   closeAll() {
     clearInterval(this.heartbeatInterval);
+    clearInterval(this.eldLogInterval);
+    try {
+      this.eld.disable();
+    } catch {
+      // ignore
+    }
     for (const clients of this.clientsByMatch.values()) {
       for (const client of clients) {
         try {
@@ -332,4 +527,8 @@ class WebSocketHub {
 module.exports = {
   WebSocketHub,
   formatBallRow,
+  encodeFrame,
+  encodeJsonFrame,
+  parseFrames,
+  MAX_REPLAY_BALLS,
 };

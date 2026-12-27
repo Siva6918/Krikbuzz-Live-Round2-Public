@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { hashPassword } = require('./db');
 const {
   verifyPassword,
@@ -34,11 +35,41 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-function sendJson(res, statusCode, payload) {
-  const body = JSON.stringify(payload);
+const BALLS_MAX_LIMIT = 3000;
+
+function sendJson(res, statusCode, payload, req = null) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  const acceptEncoding = req && req.headers ? String(req.headers['accept-encoding'] || '') : '';
+  const shouldGzip = req && body.length > 1024 && /\bgzip\b/i.test(acceptEncoding);
+  if (shouldGzip) {
+    zlib.gzip(body, (err, compressed) => {
+      if (err) {
+        res.writeHead(statusCode, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+        });
+        res.end(body);
+        return;
+      }
+      res.writeHead(statusCode, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Content-Length': compressed.length,
+        'Vary': 'Accept-Encoding',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+      });
+      res.end(compressed);
+    });
+    return;
+  }
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
+    'Content-Length': body.length,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -46,13 +77,13 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let data = '';
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > 1024 * 1024) {
+      if (size > maxBytes) {
         reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
         req.destroy();
         return;
@@ -77,9 +108,10 @@ function readJsonBody(req) {
 function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushManager = null }) {
   // Per-user sliding window for chat rate limiting: 5 messages per 10 seconds
   const chatTimestamps = new Map();
-  // Per-IP sliding windows for auth (25 / 60s) and ask (15 / 60s)
+  // Per-IP sliding windows for auth (25 / 60s), ask (15 / 60s), and push subscribe (10 / 60s)
   const authIpTimestamps = new Map();
   const askIpTimestamps = new Map();
+  const pushIpTimestamps = new Map();
   // 2-second server-side cache for deterministic /insights
   const insightsCache = new Map();
 
@@ -130,8 +162,13 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushMan
       }
 
       if (method === 'POST' && pathname === '/api/push/subscribe') {
-        if (!pushManager) return sendJson(res, 503, { error: 'Push service unavailable' });
-        const body = await readJsonBody(req);
+        if (!pushManager || !pushManager.getPublicConfig().enabled) {
+          return sendJson(res, 503, { error: 'Push notifications are not enabled (VAPID keys not configured).' });
+        }
+        if (!checkSlidingWindow(pushIpTimestamps, getClientIp(req), 10, 60_000)) {
+          return sendJson(res, 429, { error: 'Too many push subscription requests. Please try again later.' });
+        }
+        const body = await readJsonBody(req, 4096);
         const result = pushManager.subscribe(body.subscription, body.topics);
         return sendJson(res, 201, result);
       }
@@ -396,9 +433,13 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushMan
           }
 
           const rows = db
-            .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
-            .all(matchId, since);
-          return sendJson(res, 200, { balls: rows.map(formatBallRow) });
+            .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+            .all(matchId, since, BALLS_MAX_LIMIT + 1);
+          const hasMore = rows.length > BALLS_MAX_LIMIT;
+          const sliced = hasMore ? rows.slice(0, BALLS_MAX_LIMIT) : rows;
+          const balls = sliced.map(formatBallRow);
+          const nextSince = balls.length > 0 ? balls[balls.length - 1].seq : since;
+          return sendJson(res, 200, { balls, hasMore, nextSince }, req);
         }
 
         // POST /api/matches/:id/balls (admin only manual ball)

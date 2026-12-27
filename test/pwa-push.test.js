@@ -98,7 +98,7 @@ describe('P2 Web Push Notifications, Turning Points & Anti-Spam', () => {
       assert.equal(pk.enabled, true);
       assert.equal(pk.publicKey, vapid.publicKey);
 
-      const sub1 = makeClientSub('https://push.example.test/sub1');
+      const sub1 = makeClientSub('https://fcm.googleapis.com/fcm/send/sub1');
       const subRes = await fetch(`${url}/api/push/subscribe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

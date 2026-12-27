@@ -416,6 +416,100 @@ function handleIncomingBall(ball, isLive = true) {
   renderBallFeed();
 }
 
+function formatOfflineTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function resetCycleState(newCycle) {
+  state.lastCycle = newCycle;
+  state.balls = [];
+  state.oldestSeq = 0;
+  state.predictions = [];
+  state.selectedBucket = null;
+  document.querySelectorAll('.flip-bucket-card').forEach((b) => {
+    b.classList.remove('selected');
+    b.disabled = false;
+  });
+  const ps = $('predictStatusMsg');
+  if (ps) ps.textContent = '';
+  const mp = $('myPredictionsList');
+  if (mp) mp.innerHTML = '';
+  const sumEl = $('inningsSummaries');
+  if (sumEl) sumEl.innerHTML = '';
+  const tick = $('tickerText');
+  if (tick) tick.textContent = 'New fixture underway — waiting for first delivery…';
+}
+
+function updatePredictionLockUi() {
+  const m = state.match;
+  const locked = !m || m.status === 'completed' || m.predictableOver == null;
+  const targetOver = m?.predictableOver ?? Number(m?.currentOver || 1);
+  const alreadyPredicted = state.predictions.some(
+    (p) => Number(p.innings) === Number(m?.innings || 1) && Number(p.over) === Number(targetOver)
+  );
+  const badge = $('predictLockBadge');
+  if (badge) badge.classList.toggle('hidden', !(locked || alreadyPredicted));
+  document.querySelectorAll('.flip-bucket-card').forEach((btn) => {
+    btn.disabled = locked || alreadyPredicted;
+  });
+  if ($('predictOverNum') && targetOver) {
+    $('predictOverNum').textContent = String(targetOver);
+  }
+}
+
+async function pageBallsAfterReplayLimit(nextSince) {
+  let cursor = Number(nextSince || 0);
+  let pages = 0;
+  while (pages < 5) {
+    pages += 1;
+    try {
+      const res = await apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/balls?since=${cursor}`);
+      const list = res.balls || [];
+      for (const b of list) {
+        if (!state.balls.some((x) => x.seq === b.seq)) {
+          state.balls.push(b);
+        }
+        state.lastSeq = Math.max(state.lastSeq, Number(b.seq));
+      }
+      state.balls.sort((a, b) => Number(b.seq) - Number(a.seq));
+      if (state.balls.length > 180) state.balls.length = 180;
+      renderBallFeed();
+      if (!res.hasMore || !res.nextSince || res.nextSince <= cursor) break;
+      cursor = res.nextSince;
+    } catch {
+      break;
+    }
+  }
+}
+
+async function reconcileAllPanels() {
+  await Promise.all([
+    loadScorecardAndInsights(),
+    loadChat(),
+    loadPredictionsAndLeaderboard(),
+  ]);
+}
+
+function renderInningsSummaries(summaries) {
+  const el = $('inningsSummaries');
+  if (!el) return;
+  if (!Array.isArray(summaries) || summaries.length === 0) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = summaries.map((s) => `
+    <div class="glass-card" style="margin-bottom:8px;">
+      <div class="micro-label">INNINGS ${s.innings} HIGHLIGHTS (${escapeHtml(s.source || 'local-grounded')})</div>
+      <ul style="margin:6px 0 0; padding-left:18px; font-size:0.84rem; line-height:1.45;">
+        ${(s.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join('')}
+      </ul>
+    </div>
+  `).join('');
+}
+
 async function loadInitialMatch() {
   try {
     const data = await apiFetch('/api/matches');
@@ -436,6 +530,7 @@ async function loadInitialMatch() {
 
     renderScoreboard();
     renderBallFeed();
+    updatePredictionLockUi();
     await saveSnapshot({ match: state.match, balls: state.balls.slice(0, 60), updatedAt: Date.now() }).catch(() => {});
   } catch {
     const snap = await loadSnapshot().catch(() => null);
@@ -444,6 +539,9 @@ async function loadInitialMatch() {
       state.balls = snap.balls || [];
       renderScoreboard();
       renderBallFeed();
+      const timeLabel = formatOfflineTime(snap.updatedAt);
+      const textEl = $('offlineBannerText');
+      if (textEl) textEl.textContent = timeLabel ? `Offline, last updated ${timeLabel}` : 'Offline — showing cached data';
     }
     setConnectivity('offline');
   }
@@ -460,31 +558,34 @@ function connectWebSocket() {
 
   ws.addEventListener('open', () => {
     setConnectivity('online');
+    reconcileAllPanels().catch(() => {});
   });
 
   ws.addEventListener('message', (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
 
-    if (msg.type === 'match_update' && msg.match) {
+    if (msg.type === 'replay_limited') {
+      pageBallsAfterReplayLimit(msg.nextSince);
+    } else if (msg.type === 'match_update' && msg.match) {
       if (state.lastCycle && msg.match.cycle !== state.lastCycle) {
-        state.lastCycle = msg.match.cycle;
-        state.balls = [];
-        $('tickerText').textContent = 'New fixture underway — waiting for first delivery…';
+        resetCycleState(msg.match.cycle);
+        reconcileAllPanels().catch(() => {});
       }
       state.match = msg.match;
       renderScoreboard();
+      updatePredictionLockUi();
     } else if (msg.type === 'ball') {
       const ballObj = msg.ball || msg;
       if (msg.match) {
         if (state.lastCycle && msg.match.cycle !== state.lastCycle) {
-          state.lastCycle = msg.match.cycle;
-          state.balls = [];
-          $('tickerText').textContent = 'New fixture underway — waiting for first delivery…';
+          resetCycleState(msg.match.cycle);
+          reconcileAllPanels().catch(() => {});
         }
         state.match = msg.match;
       }
       handleIncomingBall(ballObj, true);
+      updatePredictionLockUi();
     } else if (msg.type === 'commentary_update') {
       const target = state.balls.find((b) => b.seq === msg.seq);
       if (target && msg.commentary) {
@@ -492,12 +593,25 @@ function connectWebSocket() {
         target.ai_source = msg.aiSource || 'gemini';
         renderBallFeed();
       }
+    } else if (msg.type === 'innings_summary') {
+      loadScorecardAndInsights().catch(() => {});
     } else if (msg.type === 'fixture_start') {
-      state.balls = [];
-      $('tickerText').textContent = `${msg.teamA} vs ${msg.teamB} — ${msg.tossText || 'Match begins'}`;
-      $('tossOverlayText').textContent = `${msg.teamA} vs ${msg.teamB} · ${msg.tossText || ''}`;
+      if (msg.cycle && msg.cycle !== state.lastCycle) {
+        resetCycleState(msg.cycle);
+      } else {
+        state.balls = [];
+      }
+      if (msg.match) {
+        state.match = msg.match;
+        renderScoreboard();
+      }
+      const tA = msg.match?.teamA || msg.teamA || '';
+      const tB = msg.match?.teamB || msg.teamB || '';
+      $('tickerText').textContent = `${tA} vs ${tB} — ${msg.tossText || 'Match begins'}`;
+      $('tossOverlayText').textContent = `${tA} vs ${tB} · ${msg.tossText || ''}`;
       $('tossOverlay').classList.remove('hidden');
       setTimeout(() => $('tossOverlay').classList.add('hidden'), 5000);
+      reconcileAllPanels().catch(() => {});
     } else if (msg.type === 'innings_break') {
       $('breakOverlayText').textContent = `${msg.summary || 'First innings complete'} · Target: ${msg.target}`;
       $('breakOverlay').classList.remove('hidden');
@@ -638,28 +752,33 @@ async function openFixtureModal(fxOrCycle) {
 }
 
 async function loadScorecardAndInsights() {
+  const cardEl = $('scorecardContent');
   try {
-    const [scRes, insRes] = await Promise.all([
+    const [scRes, insRes, sumRes] = await Promise.all([
       apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/scorecard`),
       apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/insights`),
+      apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/summaries`).catch(() => ({ summaries: [] })),
     ]);
+    renderInningsSummaries(sumRes.summaries || []);
+
     const ins = insRes.insights || insRes;
     const insEl = $('insightsStrip');
     const overs = ins.runsPerOver || [];
     const maxR = Math.max(10, ...overs.map((o) => Number(o.runs || 0)));
     const bars = overs.slice(-14).map((o, i) => {
       const h = Math.max(4, Math.round((Number(o.runs || 0) / maxR) * 44));
-      return `<rect x="${i * 22 + 4}" y="${50 - h}" width="16" height="${h}" rx="3" fill="${o.wickets ? '#f43f5e' : '#22d3ee'}" />`;
+      return `<rect x="${i * 22 + 4}" y="${50 - h}" width="16" height="${h}" rx="3" fill="${o.wickets ? '#e11d48' : '#0ea5e9'}" />`;
     }).join('');
     insEl.innerHTML = `
-      <div class="micro-label">MATCH INSIGHTS &amp; MANHATTAN</div>
+      <div class="micro-label">MATCH INSIGHTS &amp; MANHATTAN (${escapeHtml(ins.battingTeamShort || ins.battingTeam || '')})</div>
       <p>Top Scorer: <strong>${escapeHtml(ins.topScorer?.name || 'N/A')}</strong> (${ins.topScorer?.runs ?? 0}) · Best Bowler: <strong>${escapeHtml(ins.bestBowler?.name || 'N/A')}</strong> (${ins.bestBowler?.wickets ?? 0}/${ins.bestBowler?.runs ?? 0})</p>
       <p>Boundary %: <strong>${ins.boundaryRunPct ?? ins.boundaryPct ?? 0}%</strong> · Dot %: <strong>${ins.dotBallPct ?? ins.dotPct ?? 0}%</strong></p>
       <svg viewBox="0 0 320 56" width="100%" height="56" aria-label="Runs per over chart">${bars}</svg>
     `;
 
     const sc = scRes.scorecard || scRes;
-    const cardEl = $('scorecardContent');
+    await saveSnapshot({ scorecard: sc, match: state.match, balls: state.balls.slice(0, 60), summaries: sumRes.summaries || [] }).catch(() => {});
+
     const innHtml = (sc.innings || []).map((inn) => {
       const batList = inn.batting || inn.batters || [];
       const bowlList = inn.bowling || inn.bowlers || [];
@@ -673,15 +792,25 @@ async function loadScorecardAndInsights() {
           <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(bw.name)}</span></td>
           <td>${bw.overs}</td><td>${bw.runs}</td><td>${bw.wickets}</td><td>${bw.economy ?? 0}</td>
         </tr>`).join('');
-      const teamLabel = inn.team || (inn.innings === 1 ? (state.match?.teamA || 'Innings 1') : (state.match?.teamB || 'Innings 2'));
+      // Use ONLY authoritative server-supplied team name/short — never guess innings 1 = teamA
+      const teamLabel = inn.battingTeam || inn.team || `Innings ${inn.innings}`;
+      const teamShortTag = inn.battingTeamShort || inn.teamShort ? ` (${inn.battingTeamShort || inn.teamShort})` : '';
+      const extrasLine = inn.extras
+        ? `<p class="micro-label" style="margin:6px 0 0;">Extras: ${inn.extras.total} (w ${inn.extras.wides}, nb ${inn.extras.noBalls}, b ${inn.extras.byes}, lb ${inn.extras.legByes})</p>`
+        : '';
+      const fowLine = Array.isArray(inn.fallOfWickets) && inn.fallOfWickets.length > 0
+        ? `<p class="micro-label" style="margin:4px 0 0;">FoW: ${inn.fallOfWickets.map((f) => `${f.score} (${escapeHtml(f.batsman)}, ${f.over})`).join(', ')}</p>`
+        : '';
       return `
-        <h3>${escapeHtml(teamLabel)} — ${inn.runs}/${inn.wickets} (${inn.overs})</h3>
+        <h3>${escapeHtml(teamLabel)}${escapeHtml(teamShortTag)} — ${inn.runs}/${inn.wickets} (${inn.overs})</h3>
         <div class="scorecard-table-wrap">
           <table class="scorecard-table">
             <thead><tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr></thead>
             <tbody>${batRows}</tbody>
           </table>
         </div>
+        ${extrasLine}
+        ${fowLine}
         ${bowlRows ? `
         <div class="scorecard-table-wrap">
           <table class="scorecard-table">
@@ -692,15 +821,45 @@ async function loadScorecardAndInsights() {
       `;
     }).join('');
     cardEl.innerHTML = innHtml || '<p>No scorecard data yet.</p>';
-  } catch {}
+  } catch (err) {
+    const snap = await loadSnapshot().catch(() => null);
+    if (snap?.summaries) renderInningsSummaries(snap.summaries);
+    if (cardEl) {
+      cardEl.innerHTML = `<p class="error-msg">Failed to load scorecard: ${escapeHtml(err.message)}</p><button type="button" class="ghost-chip-btn" id="retryScorecardBtn">Retry</button>`;
+      $('retryScorecardBtn')?.addEventListener('click', loadScorecardAndInsights);
+    }
+  }
 }
 
 async function loadPredictionsAndLeaderboard() {
   try {
-    const lb = await apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/leaderboard`);
+    const [lb, preds] = await Promise.all([
+      apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/leaderboard`),
+      state.token
+        ? apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/predictions`).catch(() => ({ predictions: [] }))
+        : Promise.resolve({ predictions: [] }),
+    ]);
     state.leaderboard = lb.leaderboard || [];
+    state.predictions = preds.predictions || [];
     renderLeaderboard();
+    renderMyPredictions();
+    updatePredictionLockUi();
   } catch {}
+}
+
+function renderMyPredictions() {
+  const el = $('myPredictionsList');
+  if (!el) return;
+  if (!state.predictions.length) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = state.predictions.slice(-6).reverse().map((p) => `
+    <div class="leaderboard-item" style="margin-top:4px;">
+      <span>Inn ${p.innings} Ov ${p.over}: <strong>${escapeHtml(p.bucket)}</strong></span>
+      <span>${p.status === 'scored' ? `${p.points} pts (${p.actualRuns} runs)` : 'Pending'}</span>
+    </div>
+  `).join('');
 }
 
 function renderLeaderboard() {
@@ -724,21 +883,31 @@ function renderLeaderboard() {
 }
 
 async function loadChat() {
+  const box = $('chatMessages');
   try {
     const res = await apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/chat`);
     state.chatMessages = res.messages || [];
     renderChat();
-  } catch {}
+  } catch (err) {
+    if (box) {
+      box.innerHTML = `<p class="error-msg">Failed to load chat: ${escapeHtml(err.message)}</p>`;
+    }
+  }
 }
 
 function renderChat() {
   const box = $('chatMessages');
   box.innerHTML = '';
+  if (state.chatMessages.length === 0) {
+    box.innerHTML = '<p class="micro-label">No messages yet. Start the conversation!</p>';
+    return;
+  }
   for (const m of state.chatMessages.slice(-50)) {
     const div = document.createElement('div');
-    const mine = state.user && m.user_id === state.user.id;
+    const mine = state.user && (m.userId === state.user.id || m.user_id === state.user.id);
     div.className = `chat-bubble ${mine ? 'mine' : ''}`;
-    div.innerHTML = `<strong>${escapeHtml(m.user_name || m.name || 'Fan')}:</strong> ${escapeHtml(m.text)}`;
+    const displayName = m.userName || m.user_name || m.name || 'Fan';
+    div.innerHTML = `<strong>${escapeHtml(displayName)}:</strong> ${escapeHtml(m.text)}`;
     box.appendChild(div);
   }
   box.scrollTop = box.scrollHeight;
@@ -954,6 +1123,35 @@ function setupEvents() {
       $('askStatusMsg').textContent = err.message;
     }
   });
+
+  // P1-3: Voice Ask using Web Speech API (hidden if unsupported)
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const micBtn = $('askMicBtn');
+  if (SpeechRec && micBtn) {
+    micBtn.classList.remove('hidden');
+    micBtn.addEventListener('click', () => {
+      try {
+        const rec = new SpeechRec();
+        rec.lang = 'en-IN';
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+        $('askStatusMsg').textContent = 'Listening…';
+        rec.onresult = (ev) => {
+          const transcript = ev.results?.[0]?.[0]?.transcript || '';
+          if (transcript) {
+            $('askInput').value = transcript;
+            $('askStatusMsg').textContent = '';
+            $('askForm').requestSubmit();
+          }
+        };
+        rec.onerror = () => { $('askStatusMsg').textContent = 'Voice input unavailable.'; };
+        rec.onend = () => { if ($('askStatusMsg').textContent === 'Listening…') $('askStatusMsg').textContent = ''; };
+        rec.start();
+      } catch {
+        $('askStatusMsg').textContent = 'Voice input unavailable.';
+      }
+    });
+  }
 
   // Sound & Haptics
   $('soundToggleBtn').addEventListener('click', () => {
