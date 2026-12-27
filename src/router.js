@@ -96,18 +96,8 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
     return true;
   }
 
-  function isChatRateLimited(userId) {
-    const now = Date.now();
-    const list = (chatTimestamps.get(userId) || []).filter((ts) => now - ts < 10_000);
-    chatTimestamps.set(userId, list);
-    return list.length >= 5;
-  }
-
-  function recordChatTimestamp(userId) {
-    const now = Date.now();
-    const list = (chatTimestamps.get(userId) || []).filter((ts) => now - ts < 10_000);
-    list.push(now);
-    chatTimestamps.set(userId, list);
+  function reserveChatSlot(userId) {
+    return checkSlidingWindow(chatTimestamps, userId, 5, 10_000);
   }
 
   return async function handleRequest(req, res) {
@@ -255,10 +245,34 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
           });
         }
 
-        // GET /api/matches/:id/balls?since=<seq>
+        // GET /api/matches/:id/balls?since=<seq>&limit=<n>&before=<seq>
         if (method === 'GET' && sub === 'balls') {
           const sinceParam = Number(url.searchParams.get('since'));
           const since = Number.isFinite(sinceParam) && sinceParam >= 0 ? Math.floor(sinceParam) : 0;
+          const limitRaw = url.searchParams.get('limit');
+          const beforeRaw = url.searchParams.get('before');
+
+          if (limitRaw !== null) {
+            const limit = Math.max(1, Math.min(200, Math.floor(Number(limitRaw) || 50)));
+            if (beforeRaw !== null && Number.isFinite(Number(beforeRaw))) {
+              const before = Math.floor(Number(beforeRaw));
+              const rows = db
+                .prepare('SELECT * FROM balls WHERE match_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?')
+                .all(matchId, before, limit);
+              return sendJson(res, 200, {
+                balls: rows.reverse().map(formatBallRow),
+                hasMore: rows.length === limit,
+              });
+            }
+            const rows = db
+              .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?')
+              .all(matchId, since, limit);
+            return sendJson(res, 200, {
+              balls: rows.reverse().map(formatBallRow),
+              hasMore: rows.length === limit,
+            });
+          }
+
           const rows = db
             .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
             .all(matchId, since);
@@ -289,15 +303,16 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
         if (method === 'GET' && sub === 'predictions') {
           const user = authenticateRequest(req, db);
           if (!user) return sendJson(res, 200, { predictions: [] });
+          const cycle = matchRow.cycle || 1;
           const preds = db
             .prepare(`
-              SELECT id, match_id AS matchId, innings, over_num AS over, bucket, points, actual_runs AS actualRuns, actual_bucket AS actualBucket, status, created_at AS createdAt
+              SELECT id, match_id AS matchId, cycle, innings, over_num AS over, bucket, points, actual_runs AS actualRuns, actual_bucket AS actualBucket, status, created_at AS createdAt
               FROM predictions
-              WHERE match_id = ? AND user_id = ?
+              WHERE match_id = ? AND cycle = ? AND user_id = ?
               ORDER BY innings ASC, over_num ASC
             `)
-            .all(matchId, user.id);
-          return sendJson(res, 200, { predictions: preds });
+            .all(matchId, cycle, user.id);
+          return sendJson(res, 200, { predictions: preds, cycle });
         }
 
         // POST /api/matches/:id/predictions
@@ -320,50 +335,86 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
             return sendJson(res, 400, { error: `over must be an integer between 1 and ${matchRow.max_overs}` });
           }
 
-          if (matchRow.status === 'completed') {
-            return sendJson(res, 409, { error: 'Match is already completed; predictions are locked.' });
-          }
+          db.exec('BEGIN IMMEDIATE');
+          let pred;
+          try {
+            // Re-read match inside transaction to prevent race across over/innings/cycle transitions
+            const freshMatch = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
+            if (!freshMatch || freshMatch.status === 'completed') {
+              db.exec('ROLLBACK');
+              return sendJson(res, 409, { error: 'Match is already completed; predictions are locked.' });
+            }
 
-          // Enforce next-over-only predictions and lock once the over starts
-          const expectedNextOver = getPredictableOver(db, matchRow);
-          if (expectedNextOver === null) {
-            return sendJson(res, 409, { error: 'No upcoming over is open for predictions in this innings.' });
-          }
-          if (innings !== matchRow.innings || over !== expectedNextOver) {
-            return sendJson(res, 409, {
-              error: `Predictions are only open for the next over (Innings ${matchRow.innings}, Over ${expectedNextOver}).`,
-            });
-          }
+            const cycle = freshMatch.cycle || 1;
+            const expectedNextOver = getPredictableOver(db, freshMatch);
+            if (expectedNextOver === null) {
+              db.exec('ROLLBACK');
+              return sendJson(res, 409, { error: 'No upcoming over is open for predictions in this innings.' });
+            }
+            if (innings !== freshMatch.innings || over !== expectedNextOver) {
+              db.exec('ROLLBACK');
+              return sendJson(res, 409, {
+                error: `Predictions are only open for the next over (Innings ${freshMatch.innings}, Over ${expectedNextOver}).`,
+              });
+            }
 
-          const existing = db
-            .prepare('SELECT id FROM predictions WHERE match_id = ? AND user_id = ? AND innings = ? AND over_num = ?')
-            .get(matchId, user.id, innings, over);
-          if (existing) {
-            return sendJson(res, 409, {
-              error: `You have already submitted a prediction for Innings ${innings}, Over ${over}.`,
-            });
+            const existing = db
+              .prepare('SELECT id FROM predictions WHERE match_id = ? AND cycle = ? AND user_id = ? AND innings = ? AND over_num = ?')
+              .get(matchId, cycle, user.id, innings, over);
+            if (existing) {
+              db.exec('ROLLBACK');
+              return sendJson(res, 409, {
+                error: `You have already submitted a prediction for Innings ${innings}, Over ${over} in Cycle ${cycle}.`,
+              });
+            }
+
+            const resInsert = db
+              .prepare(`
+                INSERT INTO predictions (match_id, cycle, user_id, innings, over_num, bucket)
+                VALUES (?, ?, ?, ?, ?, ?)
+              `)
+              .run(matchId, cycle, user.id, innings, over, bucket);
+
+            pred = db
+              .prepare(`
+                SELECT id, match_id AS matchId, cycle, innings, over_num AS over, bucket, points, actual_runs AS actualRuns, actual_bucket AS actualBucket, status, created_at AS createdAt
+                FROM predictions WHERE id = ?
+              `)
+              .get(Number(resInsert.lastInsertRowid));
+            db.exec('COMMIT');
+          } catch (txErr) {
+            db.exec('ROLLBACK');
+            throw txErr;
           }
-
-          const resInsert = db
-            .prepare(`
-              INSERT INTO predictions (match_id, user_id, innings, over_num, bucket)
-              VALUES (?, ?, ?, ?, ?)
-            `)
-            .run(matchId, user.id, innings, over, bucket);
-
-          const pred = db
-            .prepare(`
-              SELECT id, match_id AS matchId, innings, over_num AS over, bucket, points, actual_runs AS actualRuns, actual_bucket AS actualBucket, status, created_at AS createdAt
-              FROM predictions WHERE id = ?
-            `)
-            .get(Number(resInsert.lastInsertRowid));
 
           return sendJson(res, 201, { prediction: pred });
         }
 
         // GET /api/matches/:id/leaderboard
         if (method === 'GET' && sub === 'leaderboard') {
-          return sendJson(res, 200, { leaderboard: getLeaderboard(db, matchId) });
+          const cycle = matchRow.cycle || 1;
+          return sendJson(res, 200, { leaderboard: getLeaderboard(db, matchId, cycle), cycle });
+        }
+
+        // GET /api/matches/:id/summaries
+        if (method === 'GET' && sub === 'summaries') {
+          const cycle = matchRow.cycle || 1;
+          const rows = db
+            .prepare(`
+              SELECT innings, cycle, highlights_json AS highlightsJson, source, created_at AS createdAt
+              FROM innings_summaries
+              WHERE match_id = ? AND cycle = ?
+              ORDER BY innings ASC
+            `)
+            .all(matchId, cycle);
+          const summaries = rows.map((r) => ({
+            innings: r.innings,
+            cycle: r.cycle,
+            highlights: JSON.parse(r.highlightsJson),
+            source: r.source,
+            createdAt: r.createdAt,
+          }));
+          return sendJson(res, 200, { summaries, cycle });
         }
 
         // GET /api/matches/:id/scorecard
@@ -399,14 +450,20 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
             return sendJson(res, 400, { error: 'Message text must be 500 characters or fewer' });
           }
 
-          // Check rate limit BEFORE calling external AI moderation
-          if (isChatRateLimited(user.id)) {
+          // Reserve sliding-window slot ATOMICALLY & synchronously BEFORE async moderation
+          if (!reserveChatSlot(user.id)) {
             return sendJson(res, 429, {
               error: 'Rate limit exceeded: maximum 5 messages per 10 seconds.',
             });
           }
 
-          const mod = await moderateChat(text, aiOptions);
+          // Strip HTML tags to prevent XSS/script injection in stored chat
+          const safeText = text.replace(/<[^>]*>/g, '').trim();
+          if (!safeText) {
+            return sendJson(res, 422, { error: 'Message blocked by AI moderation.', moderated: true });
+          }
+
+          const mod = await moderateChat(safeText, aiOptions);
           if (!mod.allowed) {
             return sendJson(res, 422, {
               error: mod.reason,
@@ -414,11 +471,9 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {} }) {
             });
           }
 
-          recordChatTimestamp(user.id);
-
           const insertRes = db
             .prepare('INSERT INTO chat_messages (match_id, user_id, user_name, text) VALUES (?, ?, ?, ?)')
-            .run(matchId, user.id, user.name, text);
+            .run(matchId, user.id, user.name, safeText);
 
           const message = db
             .prepare(`

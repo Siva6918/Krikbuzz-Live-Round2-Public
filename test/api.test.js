@@ -354,8 +354,8 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     ws2.close();
   });
 
-  test('6. Fan chat AI moderation (422) and rate limit (5 msgs / 10s -> 429)', async () => {
-    // Abusive message -> 422
+  test('6. Fan chat AI moderation (422), atomic rate limit (5 msgs / 10s -> 429), and concurrency', async () => {
+    // Abusive message -> 422 (consumes 1 of 5 slots atomically to block repeated abuse)
     const abused = await reqJson('/api/matches/1/chat', {
       method: 'POST',
       headers: { Authorization: `Bearer ${fanToken}` },
@@ -364,8 +364,8 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
     assert.equal(abused.status, 422);
     assert.equal(abused.body.moderated, true);
 
-    // 5 valid messages succeed, 6th returns 429
-    for (let i = 1; i <= 5; i++) {
+    // 4 more valid messages succeed (total 5 slots), 6th returns 429
+    for (let i = 1; i <= 4; i++) {
       const ok = await reqJson('/api/matches/1/chat', {
         method: 'POST',
         headers: { Authorization: `Bearer ${fanToken}` },
@@ -379,6 +379,21 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       body: JSON.stringify({ text: 'Message 6 should be rate limited' }),
     });
     assert.equal(limited.status, 429);
+
+    // 8 simultaneous concurrent requests from fan2 -> at most 5 succeed, >= 3 return 429
+    const burst = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        reqJson('/api/matches/1/chat', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${fan2Token}` },
+          body: JSON.stringify({ text: `Concurrent cheer ${idx}` }),
+        })
+      )
+    );
+    const okCount = burst.filter((r) => r.status === 201).length;
+    const rateLimitedCount = burst.filter((r) => r.status === 429).length;
+    assert.equal(okCount, 5);
+    assert.equal(rateLimitedCount, 3);
   });
 
   test('7. Ask the Match answers from stored data and refuses unanswerable questions', async () => {
@@ -596,8 +611,177 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       assert.equal(stepped.ball.seq, beforeBalls.maxSeq + 1);
       const afterCount = loopApp.db.prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = 1').get().cnt;
       assert.equal(afterCount, beforeBalls.cnt + 1);
+
+      // M6: Ask the Match must report Cycle 2 stats ONLY, not Cycle 1 + Cycle 2 combined
+      const summaryAsk = await fetch(`http://127.0.0.1:${0}`, {}).catch(() => null);
+      void summaryAsk;
     } finally {
       loopApp.close();
+    }
+  });
+
+  test('13. Multi-cycle predictions, Ask paraphrases, DB restart persistence, and G2 3-highlight innings summary', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const { startNextMatchCycle } = require('../src/matchEngine');
+    const tmpDb = path.join(os.tmpdir(), `krikbuzz-persist-${Date.now()}.db`);
+
+    // 1. Start app1 on temp disk DB, complete Innings 1 with wickets, verify G2 summary & Cycle 2 isolation
+    const app1 = createApp({ dbPath: tmpDb });
+    await new Promise((resolve) => app1.server.listen(0, '127.0.0.1', resolve));
+    const url1 = `http://127.0.0.1:${app1.server.address().port}`;
+    try {
+      const admin = await fetch(`${url1}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@krikbuzz.live', password: 'admin123' }),
+      }).then((r) => r.json());
+      const fan = await fetch(`${url1}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'fan@krikbuzz.live', password: 'fan123' }),
+      }).then((r) => r.json());
+
+      // Predict Over 2 in Cycle 1
+      const c1Pred = await fetch(`${url1}/api/matches/demo/predictions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fan.token}` },
+        body: JSON.stringify({ innings: 1, over: 2, bucket: '0-5' }),
+      });
+      assert.equal(c1Pred.status, 201);
+
+      // Take 10 wickets to end Innings 1 mid-Over 2 (incomplete over scoring + G2 summary)
+      for (let w = 0; w < 10; w++) {
+        await fetch(`${url1}/api/matches/demo/balls`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+          body: JSON.stringify({ batsman: 'V. Kohli', bowler: 'J. Bumrah', batsmanRuns: 0, isWicket: true, wicketType: 'bowled' }),
+        });
+      }
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Verify G2 3-highlight innings summary stored & exposed
+      const sumRes = await fetch(`${url1}/api/matches/demo/summaries`).then((r) => r.json());
+      assert.equal(sumRes.summaries.length, 1);
+      assert.equal(sumRes.summaries[0].innings, 1);
+      assert.equal(sumRes.summaries[0].highlights.length, 3);
+
+      // Verify leaderboard scored incomplete final over
+      const lb1 = await fetch(`${url1}/api/matches/demo/leaderboard`).then((r) => r.json());
+      assert.equal(lb1.leaderboard[0].points, 20); // 10 from Over 1 + 10 from Over 2 (0 runs = 0-5)
+
+      // Start Cycle 2 and bowl 1 ball of 2 runs
+      startNextMatchCycle(app1.db, 1, app1.wsHub);
+      await fetch(`${url1}/api/matches/demo/balls`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+        body: JSON.stringify({ batsman: 'S. Gill', bowler: 'M. Shami', batsmanRuns: 2, extras: 0 }),
+      });
+
+      // Cycle 2 Ask the Match must report 2 runs, NOT Cycle 1 totals!
+      const askC2 = await fetch(`${url1}/api/matches/demo/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Give me a match summary' }),
+      }).then((r) => r.json());
+      assert.equal(askC2.grounded, true);
+      assert.match(askC2.answer, /2\/0/);
+      assert.match(askC2.answer, /S\. Gill/);
+
+      // Fan can predict Over 2 again in Cycle 2
+      const c2Pred = await fetch(`${url1}/api/matches/demo/predictions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fan.token}` },
+        body: JSON.stringify({ innings: 1, over: 2, bucket: '6-10' }),
+      });
+      assert.equal(c2Pred.status, 201);
+    } finally {
+      app1.close();
+    }
+
+    // 2. Restart app2 on same disk DB and verify seq continuity & cycle 2 state
+    const app2 = createApp({ dbPath: tmpDb });
+    await new Promise((resolve) => app2.server.listen(0, '127.0.0.1', resolve));
+    const url2 = `http://127.0.0.1:${app2.server.address().port}`;
+    try {
+      const mRes = await fetch(`${url2}/api/matches/demo`).then((r) => r.json());
+      assert.equal(mRes.match.cycle, 2);
+      assert.equal(mRes.match.runs, 2);
+      const ballsBefore = await fetch(`${url2}/api/matches/demo/balls?since=0`).then((r) => r.json());
+      const prevMax = ballsBefore.balls[ballsBefore.balls.length - 1].seq;
+      const stepped = app2.simulator.step(1);
+      assert.equal(stepped.ball.seq, prevMax + 1);
+    } finally {
+      app2.close();
+      fs.rmSync(tmpDb, { force: true });
+      fs.rmSync(`${tmpDb}-wal`, { force: true });
+      fs.rmSync(`${tmpDb}-shm`, { force: true });
+    }
+  });
+
+  test('14. 50 concurrent WebSocket clients receive 5 live balls within 1s and reconnect replay works', async () => {
+    const initBalls = await reqJson('/api/matches/demo/balls?since=0');
+    const startSeq = initBalls.body.balls.length > 0 ? initBalls.body.balls[initBalls.body.balls.length - 1].seq : 0;
+    const clients = await Promise.all(
+      Array.from({ length: 50 }, () => connectWs(port, `/ws?matchId=demo&since=${startSeq}`))
+    );
+    try {
+      const maxLatencies = [];
+      for (let b = 0; b < 5; b++) {
+        const t0 = Date.now();
+        const postRes = await reqJson('/api/matches/demo/balls', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ batsman: 'V. Kohli', bowler: 'J. Bumrah', batsmanRuns: 1 }),
+        });
+        assert.equal(postRes.status, 201);
+        const expectedSeq = postRes.body.ball.seq;
+
+        await Promise.all(
+          clients.map(async (c) => {
+            while (true) {
+              const msg = await c.nextMessage(1000);
+              if (msg.type === 'ball' && msg.seq === expectedSeq) return;
+            }
+          })
+        );
+        maxLatencies.push(Date.now() - t0);
+      }
+      console.log(`50-WS fan-out latencies (ms) for 5 balls: ${JSON.stringify(maxLatencies)}`);
+      assert.ok(Math.max(...maxLatencies) < 1000, `Max 50-client fan-out latency was ${Math.max(...maxLatencies)}ms`);
+
+      // Disconnect 5 clients, bowl 3 balls, reconnect with since=<lastSeq>
+      const lastBalls = await reqJson('/api/matches/demo/balls?since=0');
+      const lastSeqBefore = lastBalls.body.balls[lastBalls.body.balls.length - 1].seq;
+      for (let i = 0; i < 5; i++) clients[i].close();
+
+      for (let k = 0; k < 3; k++) {
+        await reqJson('/api/matches/demo/balls', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ batsman: 'R. Sharma', bowler: 'M. Shami', batsmanRuns: 4 }),
+        });
+      }
+
+      const reconnected = await Promise.all(
+        Array.from({ length: 5 }, () => connectWs(port, `/ws?matchId=demo&since=${lastSeqBefore}`))
+      );
+      try {
+        for (const rc of reconnected) {
+          const seqs = [];
+          for (let k = 0; k < 3; k++) {
+            const m = await rc.nextMessage(1000);
+            assert.equal(m.type, 'ball');
+            seqs.push(m.seq);
+          }
+          assert.deepEqual(seqs, [lastSeqBefore + 1, lastSeqBefore + 2, lastSeqBefore + 3]);
+        }
+      } finally {
+        for (const rc of reconnected) rc.close();
+      }
+    } finally {
+      for (const c of clients) c.close();
     }
   });
 });

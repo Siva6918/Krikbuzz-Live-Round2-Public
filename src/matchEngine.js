@@ -1,4 +1,4 @@
-const { generateBallCommentary, generateBallCommentaryGemini } = require('./ai');
+const { generateBallCommentary, generateBallCommentaryGemini, generateInningsSummary } = require('./ai');
 const { formatBallRow } = require('./ws');
 
 const BUCKET_ORDER = ['0-5', '6-10', '11+'];
@@ -112,7 +112,12 @@ function formatMatchRow(row, db = null) {
   };
 }
 
-function getLeaderboard(db, matchId) {
+function getLeaderboard(db, matchId, cycle = null) {
+  let targetCycle = cycle;
+  if (targetCycle == null) {
+    const m = db.prepare('SELECT cycle FROM matches WHERE id = ?').get(matchId);
+    targetCycle = m ? m.cycle || 1 : 1;
+  }
   return db
     .prepare(`
       SELECT
@@ -124,11 +129,11 @@ function getLeaderboard(db, matchId) {
         COUNT(p.id) AS totalPredictions
       FROM predictions p
       JOIN users u ON u.id = p.user_id
-      WHERE p.match_id = ?
+      WHERE p.match_id = ? AND p.cycle = ?
       GROUP BY u.id
       ORDER BY points DESC, exactHits DESC, closeHits DESC, u.name ASC
     `)
-    .all(matchId);
+    .all(matchId, targetCycle);
 }
 
 function getScorecard(db, matchId) {
@@ -226,9 +231,9 @@ function scorePredictionsForOver(db, matchId, innings, overNum, cycle = 1) {
   const pending = db
     .prepare(`
       SELECT id, bucket FROM predictions
-      WHERE match_id = ? AND innings = ? AND over_num = ? AND status = 'pending'
+      WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ? AND status = 'pending'
     `)
-    .all(matchId, innings, overNum);
+    .all(matchId, cycle, innings, overNum);
 
   if (pending.length === 0) return false;
 
@@ -282,6 +287,42 @@ function enrichBallCommentaryAsync(db, matchId, ball, wsHub, aiOptions = {}) {
     });
 }
 
+function generateInningsSummaryAsync(db, matchId, cycle, innings, wsHub, aiOptions = {}) {
+  try {
+    const existing = db
+      .prepare('SELECT id FROM innings_summaries WHERE match_id = ? AND cycle = ? AND innings = ?')
+      .get(matchId, cycle, innings);
+    if (existing) return Promise.resolve(null);
+  } catch {
+    return Promise.resolve(null);
+  }
+
+  return generateInningsSummary(db, matchId, cycle, innings, aiOptions)
+    .then((res) => {
+      if (!res || !Array.isArray(res.highlights)) return null;
+      try {
+        db.prepare(`
+          INSERT OR IGNORE INTO innings_summaries (match_id, cycle, innings, highlights_json, source)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(matchId, cycle, innings, JSON.stringify(res.highlights), res.source || 'local-grounded');
+      } catch {
+        return null;
+      }
+      if (wsHub) {
+        wsHub.broadcastEvent(matchId, {
+          type: 'innings_summary',
+          matchId,
+          cycle,
+          innings,
+          highlights: res.highlights,
+          source: res.source || 'local-grounded',
+        });
+      }
+      return res;
+    })
+    .catch(() => null);
+}
+
 function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
   const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
   if (!match) {
@@ -330,6 +371,8 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
   let insertedBallRow;
   let updatedMatchRow;
   let scoredOver = false;
+  let endedInningsNumber = null;
+  let endedCycle = match.cycle || 1;
 
   try {
     const cycle = match.cycle || 1;
@@ -375,6 +418,10 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
 
     if (overCompleted || inningsEnded) {
       scoredOver = scorePredictionsForOver(db, matchId, match.innings, overNum, cycle);
+    }
+    if (inningsEnded) {
+      endedInningsNumber = match.innings;
+      endedCycle = cycle;
     }
 
     if (inningsEnded && match.innings === 1) {
@@ -443,13 +490,18 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}) {
     if (scoredOver) {
       wsHub.broadcastEvent(matchId, {
         type: 'leaderboard',
-        leaderboard: getLeaderboard(db, matchId),
+        matchId,
+        cycle: formattedMatch.cycle,
+        leaderboard: getLeaderboard(db, matchId, formattedMatch.cycle),
       });
     }
   }
 
-  // Non-blocking async AI commentary enrichment (fire-and-forget)
+  // Non-blocking async AI commentary & innings summary enrichment (fire-and-forget)
   enrichBallCommentaryAsync(db, matchId, ball, wsHub, aiOptions);
+  if (endedInningsNumber != null) {
+    generateInningsSummaryAsync(db, matchId, endedCycle, endedInningsNumber, wsHub, aiOptions);
+  }
 
   return { ball, match: formattedMatch, scoredOver };
 }

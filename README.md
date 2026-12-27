@@ -73,7 +73,9 @@ When no external AI provider key (`GEMINI_API_KEY` or `OPENAI_API_KEY`) is confi
 - `POST /api/auth/signup` `{ email, password, name }` → `{ "token", "user" }`
 - `POST /api/auth/login` `{ email, password }` → `{ "token", "user" }`
 - `GET /api/matches`
-- `GET /api/matches/:id/balls?since=<seq>` → `{ "balls": [...] }`
+- `GET /api/matches/:id/balls?since=<seq>` → `{ "balls": [...] }` (also supports `?limit=<n>&before=<seq>` for UI pagination)
+- `GET /api/matches/:id/scorecard` → `{ "scorecard": {...} }`
+- `GET /api/matches/:id/summaries` → `{ "summaries": [...] }` (3-highlight AI innings summaries)
 - `WS /ws?matchId=<id>&since=<seq>` → JSON messages `{ "type": "ball", "seq": ... }`
 - `POST /api/matches/:id/predictions` `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`)
 - `GET /api/matches/:id/leaderboard`

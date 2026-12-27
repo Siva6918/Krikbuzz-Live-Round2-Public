@@ -8,10 +8,13 @@
    - Checks per-user rate limit (`5` messages / `10s`) **before** invoking any external moderation call.
    - Applies deterministic local rules first, then optionally calls Gemini JSON classification (`{"allowed", "reason"}`), returning HTTP `422` on abuse and falling back safely to local rules on timeout/error.
 3. **Ask the Match (`answerMatchQuestion`)**:
-   - Computes exact match facts from SQLite (`matches`, `balls`, `predictions`).
+   - Computes exact match facts from SQLite (`matches`, `balls`, `predictions`) scoped to the active `cycle`.
    - Refuses out-of-scope questions immediately without spending external LLM budget.
-   - When `GEMINI_API_KEY` is configured, sends only the `MATCH_DATA` JSON and validates that numbers in Gemini's reply exist in `MATCH_DATA`; otherwise falls back to deterministic local answers (`local-grounded-fallback`).
+   - When `GEMINI_API_KEY` is configured, sends only the `MATCH_DATA` JSON and validates that all numbers and player names in Gemini's reply exist in `MATCH_DATA`; otherwise falls back to deterministic local answers (`local-grounded-fallback`).
+4. **Innings Summary (`generateInningsSummary` — G2)**:
+   - Generates exactly 3 concise, factual highlights when an innings ends, scoped to `(match_id, cycle, innings)` and stored idempotently in `innings_summaries`.
+   - Validates Gemini highlights against the innings' exact facts; falls back to deterministic highlights on error or validation failure.
 
 ## Provider Status
 - **Local / Default**: No external AI key is required; deterministic data-grounded local engines run by default and are disclosed via `GET /api/ai/status` and in the UI.
-- **Quota & Cost Protection**: `AI_HOURLY_QUOTA` (`200`) and `AI_DAILY_QUOTA` (`1000`) bound external calls.
+- **Quota & Cost Protection**: `AI_HOURLY_QUOTA` (`200`), `AI_DAILY_QUOTA` (`1000`), and per-flow hourly caps (`AI_COMMENTARY_HOURLY_QUOTA=40`, `AI_ASK_HOURLY_QUOTA=80`, `AI_MODERATION_HOURLY_QUOTA=60`, `AI_SUMMARY_HOURLY_QUOTA=20`) ensure commentary never starves Ask, moderation, or summaries.

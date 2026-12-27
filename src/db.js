@@ -81,10 +81,13 @@ function initDb(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_balls_match_seq ON balls(match_id, seq);
+    CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_seq ON balls(match_id, cycle, seq);
+    CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_over ON balls(match_id, cycle, innings, over_num);
 
     CREATE TABLE IF NOT EXISTS predictions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+      cycle INTEGER NOT NULL DEFAULT 1,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       innings INTEGER NOT NULL,
       over_num INTEGER NOT NULL,
@@ -94,10 +97,22 @@ function initDb(dbPath) {
       actual_bucket TEXT,
       status TEXT NOT NULL CHECK (status IN ('pending', 'scored')) DEFAULT 'pending',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(match_id, user_id, innings, over_num)
+      UNIQUE(match_id, cycle, user_id, innings, over_num)
     );
 
     CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);
+    CREATE INDEX IF NOT EXISTS idx_predictions_match_cycle_over ON predictions(match_id, cycle, innings, over_num);
+
+    CREATE TABLE IF NOT EXISTS innings_summaries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+      cycle INTEGER NOT NULL DEFAULT 1,
+      innings INTEGER NOT NULL,
+      highlights_json TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'local-grounded',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(match_id, cycle, innings)
+    );
 
     CREATE TABLE IF NOT EXISTS chat_messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,6 +140,53 @@ function initDb(dbPath) {
   const ballCols = db.prepare('PRAGMA table_info(balls)').all().map((c) => c.name);
   if (!ballCols.includes('cycle')) {
     db.exec('ALTER TABLE balls ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_seq ON balls(match_id, cycle, seq);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_over ON balls(match_id, cycle, innings, over_num);');
+
+  // Safe migration for predictions table to include cycle in UNIQUE(match_id, cycle, user_id, innings, over_num)
+  const predSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'predictions'").get();
+  const predCols = db.prepare('PRAGMA table_info(predictions)').all().map((c) => c.name);
+  if (predSchema && (!predCols.includes('cycle') || !/UNIQUE\s*\(\s*match_id\s*,\s*cycle/i.test(predSchema.sql))) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE predictions_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+          cycle INTEGER NOT NULL DEFAULT 1,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          innings INTEGER NOT NULL,
+          over_num INTEGER NOT NULL,
+          bucket TEXT NOT NULL CHECK (bucket IN ('0-5', '6-10', '11+')),
+          points INTEGER,
+          actual_runs INTEGER,
+          actual_bucket TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'scored')) DEFAULT 'pending',
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(match_id, cycle, user_id, innings, over_num)
+        );
+      `);
+      if (predCols.includes('cycle')) {
+        db.exec(`
+          INSERT INTO predictions_migrated (id, match_id, cycle, user_id, innings, over_num, bucket, points, actual_runs, actual_bucket, status, created_at)
+          SELECT id, match_id, cycle, user_id, innings, over_num, bucket, points, actual_runs, actual_bucket, status, created_at FROM predictions;
+        `);
+      } else {
+        db.exec(`
+          INSERT INTO predictions_migrated (id, match_id, cycle, user_id, innings, over_num, bucket, points, actual_runs, actual_bucket, status, created_at)
+          SELECT id, match_id, 1, user_id, innings, over_num, bucket, points, actual_runs, actual_bucket, status, created_at FROM predictions;
+        `);
+      }
+      db.exec('DROP TABLE predictions;');
+      db.exec('ALTER TABLE predictions_migrated RENAME TO predictions;');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_predictions_match_cycle_over ON predictions(match_id, cycle, innings, over_num);');
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   seedDatabase(db);

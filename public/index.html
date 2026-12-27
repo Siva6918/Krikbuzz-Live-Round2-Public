@@ -41,7 +41,10 @@
     </nav>
 
     <!-- Global error banner -->
-    <div id="global-error" class="alert alert-error hidden" role="alert"></div>
+    <div id="global-error" class="alert alert-error hidden" role="alert">
+      <span id="global-error-text"></span>
+      <button type="button" id="btn-retry-init" class="btn btn-ghost btn-sm">Retry</button>
+    </div>
 
     <!-- Scoreboard Hero -->
     <section class="scoreboard-card" aria-labelledby="scoreboard-heading">
@@ -85,16 +88,16 @@
 
     <!-- Mobile View Tabs -->
     <div class="mobile-nav" role="tablist" aria-label="Match centre sections">
-      <button type="button" class="mobile-tab active" role="tab" aria-selected="true" data-panel="feed">Live</button>
-      <button type="button" class="mobile-tab" role="tab" aria-selected="false" data-panel="scorecard">Scorecard</button>
-      <button type="button" class="mobile-tab" role="tab" aria-selected="false" data-panel="predict">Predict</button>
-      <button type="button" class="mobile-tab" role="tab" aria-selected="false" data-panel="chat">Chat &amp; AI</button>
+      <button type="button" id="mtab-feed" class="mobile-tab active" role="tab" aria-selected="true" aria-controls="panel-feed" data-panel="feed">Live</button>
+      <button type="button" id="mtab-scorecard" class="mobile-tab" role="tab" aria-selected="false" aria-controls="panel-scorecard" data-panel="scorecard">Scorecard</button>
+      <button type="button" id="mtab-predict" class="mobile-tab" role="tab" aria-selected="false" aria-controls="panel-predict" data-panel="predict">Predict</button>
+      <button type="button" id="mtab-chat" class="mobile-tab" role="tab" aria-selected="false" aria-controls="panel-chat" data-panel="chat">Chat &amp; AI</button>
     </div>
 
     <div class="grid-layout">
       <!-- Left Column: Live Ball-by-Ball, Scorecard & Ask the Match -->
       <div class="col-main">
-        <section class="card" data-panel-group="feed" aria-labelledby="feed-heading">
+        <section id="panel-feed" class="card" data-panel-group="feed" aria-labelledby="feed-heading">
           <div class="card-header">
             <h3 id="feed-heading">Ball-by-Ball Commentary</h3>
             <span id="ball-count-badge" class="badge badge-muted">0 balls</span>
@@ -102,13 +105,15 @@
           <div id="ball-feed" class="ball-feed" aria-live="polite" aria-relevant="additions">
             <p class="empty-state">Loading deliveries...</p>
           </div>
+          <button type="button" id="btn-load-older" class="btn btn-secondary btn-full hidden" style="margin-top:0.65rem;">Load Older Deliveries</button>
         </section>
 
-        <section class="card" data-panel-group="scorecard" aria-labelledby="scorecard-heading">
+        <section id="panel-scorecard" class="card" data-panel-group="scorecard" aria-labelledby="scorecard-heading">
           <div class="card-header">
             <h3 id="scorecard-heading">Live Scorecard</h3>
             <span id="scorecard-innings-badge" class="badge badge-muted">Innings 1</span>
           </div>
+          <div id="innings-summaries-box" class="summaries-box hidden" aria-label="AI Innings Highlights"></div>
           <div id="scorecard-container" class="scorecard-container">
             <p class="empty-state">Loading scorecard...</p>
           </div>

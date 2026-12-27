@@ -78,6 +78,7 @@ function formatBallRow(row) {
   return {
     id: row.id,
     matchId: row.match_id,
+    cycle: row.cycle || 1,
     seq: row.seq,
     innings: row.innings,
     over: row.over_num,
@@ -230,12 +231,20 @@ class WebSocketHub {
   }
 
   replayBalls(client, sinceSeq) {
-    const rows = this.db
-      .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
-      .all(client.matchId, sinceSeq);
-    for (const row of rows) {
-      const ball = formatBallRow(row);
-      this.sendBallToClient(client, ball);
+    const BATCH_SIZE = 200;
+    let cursor = sinceSeq;
+    const stmt = this.db.prepare(
+      'SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+    );
+    while (!client.socket.destroyed) {
+      const rows = stmt.all(client.matchId, cursor, BATCH_SIZE);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const ball = formatBallRow(row);
+        this.sendBallToClient(client, ball);
+        cursor = ball.seq;
+      }
+      if (rows.length < BATCH_SIZE) break;
     }
   }
 
@@ -248,6 +257,12 @@ class WebSocketHub {
   sendJson(client, obj) {
     if (client.socket.destroyed) {
       this.removeClient(client);
+      return;
+    }
+    // Backpressure guard for slow clients (2 MB buffer cap)
+    if (client.socket.writableLength > 2 * 1024 * 1024) {
+      this.removeClient(client);
+      client.socket.destroy();
       return;
     }
     try {

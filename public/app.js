@@ -1,10 +1,14 @@
+const MAX_VISIBLE_BALLS = 80;
+
 const state = {
   token: localStorage.getItem('krikbuzz_token') || '',
   user: null,
   matches: [],
   activeMatchId: null,
   balls: [],
+  hasMoreBalls: false,
   lastSeq: 0,
+  lastScorecardRefreshMs: 0,
   ws: null,
   reconnectTimer: null,
   reconnectAttempts: 0,
@@ -18,6 +22,8 @@ const els = {
   authArea: document.getElementById('auth-area'),
   matchTabs: document.getElementById('match-tabs'),
   globalError: document.getElementById('global-error'),
+  globalErrorText: document.getElementById('global-error-text'),
+  btnRetryInit: document.getElementById('btn-retry-init'),
   matchStatusBadge: document.getElementById('match-status-badge'),
   scoreboardHeading: document.getElementById('scoreboard-heading'),
   matchVenue: document.getElementById('match-venue'),
@@ -35,8 +41,10 @@ const els = {
   btnSimStep: document.getElementById('btn-sim-step'),
   simStatusText: document.getElementById('sim-status-text'),
   ballFeed: document.getElementById('ball-feed'),
+  btnLoadOlder: document.getElementById('btn-load-older'),
   ballCountBadge: document.getElementById('ball-count-badge'),
   scorecardInningsBadge: document.getElementById('scorecard-innings-badge'),
+  inningsSummariesBox: document.getElementById('innings-summaries-box'),
   scorecardContainer: document.getElementById('scorecard-container'),
   aiDisclosure: document.getElementById('ai-disclosure'),
   askForm: document.getElementById('ask-form'),
@@ -87,10 +95,11 @@ async function api(path, options = {}) {
 function showGlobalError(msg) {
   if (!msg) {
     els.globalError.classList.add('hidden');
-    els.globalError.textContent = '';
+    if (els.globalErrorText) els.globalErrorText.textContent = '';
     return;
   }
-  els.globalError.textContent = msg;
+  if (els.globalErrorText) els.globalErrorText.textContent = msg;
+  else els.globalError.textContent = msg;
   els.globalError.classList.remove('hidden');
 }
 
@@ -206,64 +215,88 @@ function renderScoreboard() {
   renderMatchTabs();
 }
 
-function renderBalls() {
-  els.ballCountBadge.textContent = `${state.balls.length} ball${state.balls.length !== 1 ? 's' : ''}`;
+function createBallElement(b) {
+  const item = document.createElement('div');
+  let cls = 'ball-item';
+  if (b.isWicket) cls += ' wicket';
+  else if (b.batsmanRuns === 4 || b.batsmanRuns === 6) cls += ' boundary';
+  item.className = cls;
+  item.dataset.seq = String(b.seq);
 
-  // Recent strip
+  const seqEl = document.createElement('span');
+  seqEl.className = 'ball-seq';
+  seqEl.textContent = `#${b.seq}`;
+
+  const commEl = document.createElement('span');
+  commEl.className = 'ball-comm';
+  commEl.textContent = b.commentary;
+
+  item.append(seqEl, commEl);
+  return item;
+}
+
+function renderRecentStrip() {
   els.recentBalls.innerHTML = '';
   const recent = state.balls.slice(-8);
   if (recent.length === 0) {
     els.recentBalls.innerHTML = '<span class="muted">No balls yet</span>';
-  } else {
-    for (const b of recent) {
-      const chip = document.createElement('span');
-      let cls = 'ball-chip';
-      let label = String(b.runs);
-      if (b.isWicket) {
-        cls += ' wicket';
-        label = 'W';
-      } else if (b.extraType === 'wide') {
-        label = `${b.runs}wd`;
-      } else if (b.extraType === 'noball') {
-        label = `${b.runs}nb`;
-      } else if (b.batsmanRuns === 6) {
-        cls += ' six';
-        label = '6';
-      } else if (b.batsmanRuns === 4) {
-        cls += ' four';
-        label = '4';
-      }
-      chip.className = cls;
-      chip.textContent = label;
-      els.recentBalls.append(chip);
-    }
+    return;
   }
+  for (const b of recent) {
+    const chip = document.createElement('span');
+    let cls = 'ball-chip';
+    let label = String(b.runs);
+    if (b.isWicket) {
+      cls += ' wicket';
+      label = 'W';
+    } else if (b.extraType === 'wide') {
+      label = `${b.runs}wd`;
+    } else if (b.extraType === 'noball') {
+      label = `${b.runs}nb`;
+    } else if (b.batsmanRuns === 6) {
+      cls += ' six';
+      label = '6';
+    } else if (b.batsmanRuns === 4) {
+      cls += ' four';
+      label = '4';
+    }
+    chip.className = cls;
+    chip.textContent = label;
+    els.recentBalls.append(chip);
+  }
+}
 
-  // Feed (newest first)
+function renderBalls() {
+  els.ballCountBadge.textContent = `${state.balls.length} loaded`;
+  renderRecentStrip();
+
   els.ballFeed.innerHTML = '';
   if (state.balls.length === 0) {
     els.ballFeed.innerHTML = '<p class="empty-state">Waiting for the first delivery...</p>';
-    return;
+  } else {
+    const visible = state.balls.slice(-MAX_VISIBLE_BALLS).reverse();
+    const frag = document.createDocumentFragment();
+    for (const b of visible) {
+      frag.append(createBallElement(b));
+    }
+    els.ballFeed.append(frag);
   }
 
-  const reversed = [...state.balls].reverse();
-  for (const b of reversed) {
-    const item = document.createElement('div');
-    let cls = 'ball-item';
-    if (b.isWicket) cls += ' wicket';
-    else if (b.batsmanRuns === 4 || b.batsmanRuns === 6) cls += ' boundary';
-    item.className = cls;
+  if (els.btnLoadOlder) {
+    els.btnLoadOlder.classList.toggle('hidden', !state.hasMoreBalls);
+  }
+}
 
-    const seqEl = document.createElement('span');
-    seqEl.className = 'ball-seq';
-    seqEl.textContent = `#${b.seq}`;
+function appendLiveBall(b) {
+  const empty = els.ballFeed.querySelector('.empty-state');
+  if (empty) empty.remove();
 
-    const commEl = document.createElement('span');
-    commEl.className = 'ball-comm';
-    commEl.textContent = b.commentary;
+  els.ballCountBadge.textContent = `${state.balls.length} loaded`;
+  renderRecentStrip();
 
-    item.append(seqEl, commEl);
-    els.ballFeed.append(item);
+  els.ballFeed.prepend(createBallElement(b));
+  while (els.ballFeed.children.length > MAX_VISIBLE_BALLS) {
+    els.ballFeed.lastElementChild.remove();
   }
 }
 
@@ -353,10 +386,45 @@ function renderScorecard(scorecard) {
   }
 }
 
+function renderSummaries(summaries) {
+  if (!els.inningsSummariesBox) return;
+  els.inningsSummariesBox.innerHTML = '';
+  if (!summaries || summaries.length === 0) {
+    els.inningsSummariesBox.classList.add('hidden');
+    return;
+  }
+  els.inningsSummariesBox.classList.remove('hidden');
+  for (const s of summaries) {
+    const card = document.createElement('div');
+    card.className = 'summary-card';
+    const title = document.createElement('h4');
+    title.className = 'summary-card-title';
+    title.textContent = `Innings ${s.innings} AI Highlights (${s.source})`;
+    const ul = document.createElement('ul');
+    ul.className = 'summary-list';
+    for (const h of s.highlights || []) {
+      const li = document.createElement('li');
+      li.textContent = h;
+      ul.append(li);
+    }
+    card.append(title, ul);
+    els.inningsSummariesBox.append(card);
+  }
+}
+
 async function loadScorecard(matchId) {
   try {
     const data = await api(`/api/matches/${matchId}/scorecard`);
     renderScorecard(data.scorecard);
+  } catch {
+    // ignore transient error
+  }
+}
+
+async function loadSummaries(matchId) {
+  try {
+    const data = await api(`/api/matches/${matchId}/summaries`);
+    renderSummaries(data.summaries);
   } catch {
     // ignore transient error
   }
@@ -405,11 +473,12 @@ function setWsBadge(mode, text) {
 
 async function reconcileAfterReconnect(matchId) {
   try {
-    const [matchRes, lbData, chatData, scData] = await Promise.all([
+    const [matchRes, lbData, chatData, scData, sumData] = await Promise.all([
       api(`/api/matches/${matchId}`),
       api(`/api/matches/${matchId}/leaderboard`),
       api(`/api/matches/${matchId}/chat`),
       api(`/api/matches/${matchId}/scorecard`),
+      api(`/api/matches/${matchId}/summaries`),
     ]);
     if (matchRes.match) {
       const idx = state.matches.findIndex((m) => m.id === matchRes.match.id);
@@ -418,6 +487,7 @@ async function reconcileAfterReconnect(matchId) {
     }
     renderLeaderboard(lbData.leaderboard);
     renderScorecard(scData.scorecard);
+    renderSummaries(sumData.summaries);
     els.chatMessages.innerHTML = '';
     if (!chatData.messages || chatData.messages.length === 0) {
       els.chatMessages.innerHTML = '<p class="empty-state">No chat messages yet. Say hello!</p>';
@@ -478,16 +548,27 @@ function connectWebSocket(matchId) {
       }
       if (msg.seq > state.lastSeq) {
         state.balls.push(msg);
+        if (state.balls.length > MAX_VISIBLE_BALLS * 2) {
+          state.balls = state.balls.slice(-MAX_VISIBLE_BALLS);
+          state.hasMoreBalls = true;
+        }
         state.lastSeq = msg.seq;
-        renderBalls();
-        loadScorecard(state.activeMatchId);
+        appendLiveBall(msg);
+        const nowMs = Date.now();
+        if (nowMs - state.lastScorecardRefreshMs > 2000) {
+          state.lastScorecardRefreshMs = nowMs;
+          loadScorecard(state.activeMatchId);
+        }
       }
     } else if (msg.type === 'commentary_update' && msg.seq) {
       const target = state.balls.find((b) => b.seq === msg.seq);
       if (target && msg.commentary) {
         target.commentary = msg.commentary;
-        renderBalls();
+        const el = els.ballFeed.querySelector(`[data-seq="${msg.seq}"] .ball-comm`);
+        if (el) el.textContent = msg.commentary;
       }
+    } else if (msg.type === 'innings_summary') {
+      loadSummaries(state.activeMatchId);
     } else if (msg.type === 'match_update' && msg.match) {
       const idx = state.matches.findIndex((m) => m.id === msg.match.id);
       if (idx !== -1) {
@@ -554,18 +635,21 @@ async function selectMatch(matchId) {
   renderBalls();
 
   try {
-    const [ballsData, lbData, chatData, scData] = await Promise.all([
-      api(`/api/matches/${matchId}/balls?since=0`),
+    const [ballsData, lbData, chatData, scData, sumData] = await Promise.all([
+      api(`/api/matches/${matchId}/balls?limit=60`),
       api(`/api/matches/${matchId}/leaderboard`),
       api(`/api/matches/${matchId}/chat`),
       api(`/api/matches/${matchId}/scorecard`),
+      api(`/api/matches/${matchId}/summaries`),
     ]);
 
     state.balls = ballsData.balls || [];
+    state.hasMoreBalls = Boolean(ballsData.hasMore);
     state.lastSeq = state.balls.length > 0 ? state.balls[state.balls.length - 1].seq : 0;
     renderBalls();
     renderLeaderboard(lbData.leaderboard);
     renderScorecard(scData.scorecard);
+    renderSummaries(sumData.summaries);
 
     els.chatMessages.innerHTML = '';
     if (!chatData.messages || chatData.messages.length === 0) {
@@ -819,6 +903,45 @@ mobileTabs.forEach((tab, idx) => {
     }
   });
 });
+
+if (mobileTabs.length > 0) {
+  activateMobileTab(mobileTabs[0]);
+}
+
+if (els.btnLoadOlder) {
+  els.btnLoadOlder.addEventListener('click', async () => {
+    if (!state.activeMatchId || state.balls.length === 0) return;
+    const oldestSeq = state.balls[0].seq;
+    els.btnLoadOlder.disabled = true;
+    try {
+      const older = await api(`/api/matches/${state.activeMatchId}/balls?before=${oldestSeq}&limit=50`);
+      if (older.balls && older.balls.length > 0) {
+        state.balls = [...older.balls, ...state.balls];
+        state.hasMoreBalls = Boolean(older.hasMore);
+        const frag = document.createDocumentFragment();
+        for (const b of [...older.balls].reverse()) {
+          frag.append(createBallElement(b));
+        }
+        els.ballFeed.append(frag);
+        els.ballCountBadge.textContent = `${state.balls.length} loaded`;
+      } else {
+        state.hasMoreBalls = false;
+      }
+      els.btnLoadOlder.classList.toggle('hidden', !state.hasMoreBalls);
+    } catch (err) {
+      showGlobalError(err.message);
+    } finally {
+      els.btnLoadOlder.disabled = false;
+    }
+  });
+}
+
+if (els.btnRetryInit) {
+  els.btnRetryInit.addEventListener('click', () => {
+    showGlobalError('');
+    init();
+  });
+}
 
 // Initialize
 async function init() {
