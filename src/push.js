@@ -4,6 +4,32 @@ const ALLOWED_TOPICS = ['wicket', 'milestone', 'innings_end', 'result', 'tight_f
 const DEFAULT_TOPICS = ['wicket', 'innings_end', 'result'];
 const MAX_PUSHES_PER_HOUR = 6;
 const COALESCE_WINDOW_MS = 20_000;
+const ALLOWED_PUSH_HOSTS = [
+  'fcm.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'push.services.mozilla.com',
+  'web.push.apple.com',
+  'notify.windows.com',
+];
+const MAX_SUB_ENDPOINT_LEN = 2048;
+const MAX_KEY_LEN = 256;
+const PUSH_FETCH_TIMEOUT_MS = 8000;
+
+function isAllowedPushEndpoint(rawEndpoint) {
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_PUSH_HOSTS.includes(host)) return true;
+  if (host.endsWith('.push.apple.com') || host.endsWith('.notify.windows.com') || host.endsWith('.googleapis.com')) {
+    return true;
+  }
+  return false;
+}
 
 function b64url(buf) {
   return Buffer.from(buf)
@@ -101,13 +127,24 @@ class PushManager {
   }
 
   subscribe(subscription, topics) {
-    if (!subscription || typeof subscription.endpoint !== 'string' || !subscription.endpoint.startsWith('http')) {
+    if (!subscription || typeof subscription.endpoint !== 'string' || subscription.endpoint.length > MAX_SUB_ENDPOINT_LEN) {
       const err = new Error('Valid push subscription endpoint is required');
       err.statusCode = 400;
       throw err;
     }
+    const allowInsecure = Boolean(this.options.allowInsecureEndpoints);
+    if (!allowInsecure && !isAllowedPushEndpoint(subscription.endpoint)) {
+      const err = new Error('Push endpoint must use HTTPS on an allowed push-service host');
+      err.statusCode = 400;
+      throw err;
+    }
     const keys = subscription.keys || {};
-    if (typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string') {
+    if (
+      typeof keys.p256dh !== 'string' ||
+      typeof keys.auth !== 'string' ||
+      keys.p256dh.length > MAX_KEY_LEN ||
+      keys.auth.length > MAX_KEY_LEN
+    ) {
       const err = new Error('Push subscription keys (p256dh, auth) are required');
       err.statusCode = 400;
       throw err;
@@ -218,16 +255,24 @@ class PushManager {
         const jwt = signVapidJwt(audience, cfg.subject, cfg.publicKey, cfg.privateKey);
         const encrypted = encryptWebPushPayload(payloadJson, keys.p256dh, keys.auth);
 
-        const res = await this.fetchImpl(sub.endpoint, {
-          method: 'POST',
-          headers: {
-            TTL: '120',
-            'Content-Type': 'application/octet-stream',
-            'Content-Encoding': 'aes128gcm',
-            Authorization: `vapid t=${jwt}, k=${cfg.publicKey}`,
-          },
-          body: encrypted,
-        });
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), PUSH_FETCH_TIMEOUT_MS);
+        let res;
+        try {
+          res = await this.fetchImpl(sub.endpoint, {
+            method: 'POST',
+            headers: {
+              TTL: '120',
+              'Content-Type': 'application/octet-stream',
+              'Content-Encoding': 'aes128gcm',
+              Authorization: `vapid t=${jwt}, k=${cfg.publicKey}`,
+            },
+            body: encrypted,
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timeout);
+        }
 
         if (res.status === 404 || res.status === 410) {
           this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(sub.endpoint);
@@ -253,6 +298,8 @@ class PushManager {
 module.exports = {
   ALLOWED_TOPICS,
   DEFAULT_TOPICS,
+  ALLOWED_PUSH_HOSTS,
+  isAllowedPushEndpoint,
   PushManager,
   getVapidConfig,
 };

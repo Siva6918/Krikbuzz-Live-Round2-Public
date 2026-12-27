@@ -64,6 +64,38 @@ function getPredictableOver(db, row) {
   return null;
 }
 
+function getInningsTeams(match, inningsNum) {
+  const inn1Team =
+    match.innings1_team || (match.innings === 2 ? match.bowling_team : match.batting_team) || match.team_a;
+  const inn2Team =
+    match.innings2_team || (match.innings === 2 ? match.batting_team : match.bowling_team) || match.team_b;
+  const shortFor = (name) => {
+    if (name === match.team_a) return match.team_a_short;
+    if (name === match.team_b) return match.team_b_short;
+    try {
+      return getFranchise(name).short;
+    } catch {
+      return String(name || 'TBC').slice(0, 3).toUpperCase();
+    }
+  };
+  const inn1Short = match.innings1_team_short || shortFor(inn1Team);
+  const inn2Short = match.innings2_team_short || shortFor(inn2Team);
+  if (Number(inningsNum) === 2) {
+    return {
+      battingTeam: inn2Team,
+      battingTeamShort: inn2Short,
+      bowlingTeam: inn1Team,
+      bowlingTeamShort: inn1Short,
+    };
+  }
+  return {
+    battingTeam: inn1Team,
+    battingTeamShort: inn1Short,
+    bowlingTeam: inn2Team,
+    bowlingTeamShort: inn2Short,
+  };
+}
+
 function formatMatchRow(row, db = null) {
   const runRate = row.legal_balls > 0 ? Number(((row.runs * 6) / row.legal_balls).toFixed(2)) : 0;
   const predictableOver = db ? getPredictableOver(db, row) : row.current_over;
@@ -73,6 +105,8 @@ function formatMatchRow(row, db = null) {
     const runsNeeded = Math.max(0, row.target - row.runs);
     requiredRunRate = ballsLeft > 0 ? Number(((runsNeeded * 6) / ballsLeft).toFixed(2)) : null;
   }
+  const inn1 = getInningsTeams(row, 1);
+  const inn2 = getInningsTeams(row, 2);
   return {
     id: row.id,
     slug: row.slug || `match-${row.id}`,
@@ -89,6 +123,10 @@ function formatMatchRow(row, db = null) {
     innings: row.innings,
     battingTeam: row.batting_team,
     bowlingTeam: row.bowling_team,
+    innings1Team: inn1.battingTeam,
+    innings1TeamShort: inn1.battingTeamShort,
+    innings2Team: inn2.battingTeam,
+    innings2TeamShort: inn2.battingTeamShort,
     runs: row.runs,
     wickets: row.wickets,
     legalBalls: row.legal_balls,
@@ -145,10 +183,20 @@ function getScorecard(db, matchId) {
   const inningsMap = new Map();
   for (const b of balls) {
     if (!inningsMap.has(b.innings)) {
+      const teams = getInningsTeams(match, b.innings);
       inningsMap.set(b.innings, {
         innings: b.innings,
+        team: teams.battingTeam,
+        teamShort: teams.battingTeamShort,
+        battingTeam: teams.battingTeam,
+        battingTeamShort: teams.battingTeamShort,
+        bowlingTeam: teams.bowlingTeam,
+        bowlingTeamShort: teams.bowlingTeamShort,
         batting: new Map(),
         bowling: new Map(),
+        fallOfWickets: [],
+        partnerships: [],
+        currentStand: { runs: 0, balls: 0, wicketNum: 1 },
         extras: { total: 0, wides: 0, noBalls: 0, byes: 0, legByes: 0 },
         runs: 0,
         wickets: 0,
@@ -182,13 +230,34 @@ function getScorecard(db, matchId) {
     if (b.extra_type !== 'wide') bat.balls += 1;
     if (b.batsman_runs === 4) bat.fours += 1;
     if (b.batsman_runs === 6) bat.sixes += 1;
+
+    inn.currentStand.runs += b.runs;
+    if (b.is_legal) inn.currentStand.balls += 1;
+
     if (b.is_wicket) {
       const dismissed = b.dismissed_batsman || b.batsman;
       if (inn.batting.has(dismissed)) {
         const d = inn.batting.get(dismissed);
         d.out = true;
-        d.dismissal = `${b.wicket_type || 'out'} b ${b.bowler}`;
+        const wType = b.wicket_type || 'out';
+        if (wType === 'caught' && b.fielder) {
+          d.dismissal = `c ${b.fielder} b ${b.bowler}`;
+        } else if (wType === 'stumped' && b.fielder) {
+          d.dismissal = `st ${b.fielder} b ${b.bowler}`;
+        } else if (wType === 'run out') {
+          d.dismissal = b.fielder ? `run out (${b.fielder})` : 'run out';
+        } else {
+          d.dismissal = `${wType} b ${b.bowler}`;
+        }
       }
+      inn.fallOfWickets.push({
+        wicket: inn.wickets,
+        score: `${inn.runs}/${inn.wickets}`,
+        batsman: dismissed,
+        over: formatOvers(inn.legalBalls),
+      });
+      inn.partnerships.push({ ...inn.currentStand });
+      inn.currentStand = { runs: 0, balls: 0, wicketNum: inn.wickets + 1 };
     }
 
     if (!inn.bowling.has(b.bowler)) {
@@ -200,26 +269,48 @@ function getScorecard(db, matchId) {
     if (b.is_wicket && b.wicket_type !== 'run out') bowl.wickets += 1;
   }
 
-  const inningsList = [...inningsMap.values()].map((inn) => ({
-    innings: inn.innings,
-    runs: inn.runs,
-    wickets: inn.wickets,
-    overs: formatOvers(inn.legalBalls),
-    extras: inn.extras,
-    batting: [...inn.batting.values()].map((p) => ({
-      ...p,
-      strikeRate: p.balls > 0 ? Number(((p.runs / p.balls) * 100).toFixed(1)) : 0,
-    })),
-    bowling: [...inn.bowling.values()].map((bw) => ({
-      ...bw,
-      overs: formatOvers(bw.legalBalls),
-      economy: bw.legalBalls > 0 ? Number(((bw.runs * 6) / bw.legalBalls).toFixed(2)) : 0,
-    })),
-  }));
+  const inningsList = [...inningsMap.values()].map((inn) => {
+    const partnerships = [...inn.partnerships];
+    if (inn.currentStand.runs > 0 || inn.currentStand.balls > 0) {
+      partnerships.push({ ...inn.currentStand, unbroken: true });
+    }
+    return {
+      innings: inn.innings,
+      team: inn.team,
+      teamShort: inn.teamShort,
+      battingTeam: inn.battingTeam,
+      battingTeamShort: inn.battingTeamShort,
+      bowlingTeam: inn.bowlingTeam,
+      bowlingTeamShort: inn.bowlingTeamShort,
+      runs: inn.runs,
+      wickets: inn.wickets,
+      overs: formatOvers(inn.legalBalls),
+      extras: inn.extras,
+      fallOfWickets: inn.fallOfWickets,
+      partnerships,
+      batting: [...inn.batting.values()].map((p) => ({
+        ...p,
+        strikeRate: p.balls > 0 ? Number(((p.runs / p.balls) * 100).toFixed(1)) : 0,
+      })),
+      bowling: [...inn.bowling.values()].map((bw) => ({
+        ...bw,
+        overs: formatOvers(bw.legalBalls),
+        economy: bw.legalBalls > 0 ? Number(((bw.runs * 6) / bw.legalBalls).toFixed(2)) : 0,
+      })),
+    };
+  });
+
+  const inn1 = getInningsTeams(match, 1);
+  const inn2 = getInningsTeams(match, 2);
 
   return {
     matchId,
+    cycle,
     currentInnings: match.innings,
+    innings1Team: inn1.battingTeam,
+    innings1TeamShort: inn1.battingTeamShort,
+    innings2Team: inn2.battingTeam,
+    innings2TeamShort: inn2.battingTeamShort,
     innings: inningsList,
   };
 }
@@ -294,12 +385,45 @@ function getMatchInsights(db, matchId) {
   const runsPerOver = [...oversMap.values()].sort((a, b) => a.over - b.over);
   const highestOver = [...runsPerOver].sort((a, b) => b.runs - a.runs || a.over - b.over)[0] || null;
 
+  const currentTeams = getInningsTeams(match, match.innings);
+  const lastBall = balls.length > 0 ? balls[balls.length - 1] : null;
+  let lastWicket = null;
+  for (let i = balls.length - 1; i >= 0; i--) {
+    if (balls[i].is_wicket) {
+      const wb = balls[i];
+      lastWicket = {
+        batsman: wb.dismissed_batsman || wb.batsman,
+        bowler: wb.bowler,
+        wicketType: wb.wicket_type || 'out',
+        over: formatOvers(balls.slice(0, i + 1).filter((x) => x.is_legal).length),
+      };
+      break;
+    }
+  }
+  const activeBatters = [];
+  if (lastBall) {
+    if (lastBall.batsman && batting.has(lastBall.batsman)) activeBatters.push(batting.get(lastBall.batsman));
+    if (lastBall.non_striker && batting.has(lastBall.non_striker)) activeBatters.push(batting.get(lastBall.non_striker));
+  }
+
   return {
     matchId,
     cycle,
     innings: match.innings,
+    battingTeam: currentTeams.battingTeam,
+    battingTeamShort: currentTeams.battingTeamShort,
+    bowlingTeam: currentTeams.bowlingTeam,
+    bowlingTeamShort: currentTeams.bowlingTeamShort,
     topScorer,
     bestBowler,
+    activeBatters,
+    currentBowler: lastBall && bowling.has(lastBall.bowler)
+      ? {
+          ...bowling.get(lastBall.bowler),
+          overs: formatOvers(bowling.get(lastBall.bowler).legalBalls),
+        }
+      : null,
+    lastWicket,
     boundaryRunPct: totalRuns > 0 ? Number(((boundaryRuns / totalRuns) * 100).toFixed(1)) : 0,
     boundaryBallPct: legalBalls > 0 ? Number(((boundaryBalls / legalBalls) * 100).toFixed(1)) : 0,
     dotBallPct: legalBalls > 0 ? Number(((dotBalls / legalBalls) * 100).toFixed(1)) : 0,
@@ -492,11 +616,6 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
   const overNum = Math.floor(match.legal_balls / 6) + 1;
   const ballInOver = (match.legal_balls % 6) + 1;
 
-  const seqRow = db
-    .prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM balls WHERE match_id = ?')
-    .get(matchId);
-  const nextSeq = (seqRow ? seqRow.maxSeq : 0) + 1;
-
   // Use pre-generated commentary (script / bank / over-batched AI) or deterministic local fallback
   const commentary = ballInput.commentary
     ? ballInput.commentary
@@ -534,6 +653,17 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
 
   try {
     const cycle = match.cycle || 1;
+    // Durable monotonic sequence counter incremented atomically inside this transaction
+    const seqCounterRow = db.prepare('SELECT last_seq FROM match_sequences WHERE match_id = ?').get(matchId);
+    const baseSeq = seqCounterRow
+      ? seqCounterRow.last_seq
+      : db.prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM balls WHERE match_id = ?').get(matchId).maxSeq;
+    const nextSeq = baseSeq + 1;
+    db.prepare(`
+      INSERT INTO match_sequences (match_id, last_seq) VALUES (?, ?)
+      ON CONFLICT(match_id) DO UPDATE SET last_seq = excluded.last_seq
+    `).run(matchId, nextSeq);
+
     const insertRes = db
       .prepare(`
         INSERT INTO balls (
@@ -697,18 +827,27 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
   return { ball, match: formattedMatch, scoredOver };
 }
 
-function startNextMatchCycle(db, matchId, wsHub) {
+function startNextMatchCycle(db, matchId, wsHub, options = {}) {
   const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
   if (!match) return null;
 
   const nextCycle = (match.cycle || 1) + 1;
+  const batFirst = options.batFirst || match.team_a;
+  const bowlFirst = batFirst === match.team_b ? match.team_a : match.team_b;
+  const batShort = batFirst === match.team_b ? match.team_b_short : match.team_a_short;
+  const bowlShort = bowlFirst === match.team_b ? match.team_b_short : match.team_a_short;
+
   db.prepare(`
     UPDATE matches
     SET cycle = ?,
         status = 'live',
         innings = 1,
-        batting_team = team_a,
-        bowling_team = team_b,
+        batting_team = ?,
+        bowling_team = ?,
+        innings1_team = ?,
+        innings1_team_short = ?,
+        innings2_team = ?,
+        innings2_team_short = ?,
         runs = 0,
         wickets = 0,
         legal_balls = 0,
@@ -719,7 +858,7 @@ function startNextMatchCycle(db, matchId, wsHub) {
         target = NULL,
         result_text = NULL
     WHERE id = ?
-  `).run(nextCycle, matchId);
+  `).run(nextCycle, batFirst, bowlFirst, batFirst, batShort, bowlFirst, bowlShort, matchId);
 
   const updated = formatMatchRow(db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId), db);
   if (wsHub) {
@@ -784,12 +923,9 @@ function finalizePastFixtureRow(db, row) {
   );
 }
 
-function pruneOldBalls(db) {
-  try {
-    db.prepare("DELETE FROM balls WHERE created_at < datetime('now', '-3 days')").run();
-  } catch {
-    // ignore
-  }
+function pruneOldBalls() {
+  // P0-2: Ball-by-ball history retention enabled through 31 Jan (and beyond). No rows are deleted.
+  return { deleted: 0, retained: true };
 }
 
 function getLeagueTable(db) {
@@ -861,6 +997,9 @@ function activateFixtureOnDemoMatch(db, fixtureRow, wsHub, fastForwardCount = 0)
     .prepare('SELECT COUNT(*) AS cnt FROM balls WHERE match_id = ? AND cycle = ?')
     .get(demoMatch.id, targetCycle).cnt;
 
+  const batFirstShort = script.batFirst === fixtureRow.team_b ? fixtureRow.team_b_short : fixtureRow.team_a_short;
+  const bowlFirstShort = script.bowlFirst === fixtureRow.team_b ? fixtureRow.team_b_short : fixtureRow.team_a_short;
+
   if (alreadyPlayed === 0) {
     db.prepare(`
       UPDATE matches
@@ -877,6 +1016,10 @@ function activateFixtureOnDemoMatch(db, fixtureRow, wsHub, fastForwardCount = 0)
           innings = 1,
           batting_team = ?,
           bowling_team = ?,
+          innings1_team = ?,
+          innings1_team_short = ?,
+          innings2_team = ?,
+          innings2_team_short = ?,
           runs = 0,
           wickets = 0,
           legal_balls = 0,
@@ -899,6 +1042,10 @@ function activateFixtureOnDemoMatch(db, fixtureRow, wsHub, fastForwardCount = 0)
       LEAGUE_OVERS,
       script.batFirst,
       script.bowlFirst,
+      script.batFirst,
+      batFirstShort,
+      script.bowlFirst,
+      bowlFirstShort,
       script.tossText,
       demoMatch.id
     );
@@ -910,6 +1057,11 @@ function activateFixtureOnDemoMatch(db, fixtureRow, wsHub, fastForwardCount = 0)
         suppressPush: true,
         suppressAi: true,
       });
+    }
+    // P1-1: Backfill accurate G2 3-highlight summary if fast-forward crossed innings 1
+    const afterFf = db.prepare('SELECT innings FROM matches WHERE id = ?').get(demoMatch.id);
+    if (afterFf && afterFf.innings >= 2) {
+      generateInningsSummaryAsync(db, demoMatch.id, targetCycle, 1, null, {});
     }
   }
 
@@ -948,9 +1100,7 @@ function syncScheduleAndFastForward(db, wsHub, nowMs = Date.now()) {
     finalizePastFixtureRow(db, r);
   }
 
-  // Prune ball-by-ball rows older than 3 days while keeping fixtures.scorecard_json forever
-  pruneOldBalls(db);
-
+  // History retained permanently (no 3-day deletion).
   const currentFixture = db.prepare('SELECT * FROM fixtures WHERE day = ? AND slot = ?').get(day, slot);
   if (!currentFixture) return null;
 
@@ -981,6 +1131,70 @@ class SimulatorManager {
     this.timers = new Map(); // matchId -> { timer, intervalMs, loop }
     this.plans = new Map(); // `${matchId}:${cycle}:${innings}:${over}` -> over plan
     this.activeScripts = new Map(); // matchId -> { fixtureId, cycle, script, nextIndex }
+    this.scriptOverAi = new Map(); // `${matchId}:${cycle}:${innings}:${over}` -> { requested, deliveries: [{ delivery, line, ball, applied }] }
+  }
+
+  prepareScriptOverAi(matchId, activeScript, startIndex) {
+    if (!this.aiCommentaryEnabled()) return;
+    const deliveries = activeScript?.script?.deliveries;
+    if (!Array.isArray(deliveries) || startIndex >= deliveries.length) return;
+    const first = deliveries[startIndex];
+    const targetInnings = first.innings || 1;
+    const targetOver = first.over || 1;
+    const key = `${matchId}:${activeScript.cycle}:${targetInnings}:${targetOver}`;
+    if (this.scriptOverAi.has(key)) return;
+
+    const overItems = [];
+    for (let i = startIndex; i < deliveries.length; i++) {
+      const d = deliveries[i];
+      if ((d.innings || 1) !== targetInnings || (d.over || 1) !== targetOver) break;
+      overItems.push({ index: i, delivery: d, line: null, ball: null, applied: false });
+    }
+    if (overItems.length === 0) return;
+
+    const entry = { key, matchId, items: overItems };
+    // Prune older keys for this match so memory stays bounded
+    for (const k of this.scriptOverAi.keys()) {
+      if (k.startsWith(`${matchId}:`) && k !== key) {
+        const parts = k.split(':');
+        const kCycle = Number(parts[1]);
+        const kOver = Number(parts[3]);
+        if (kCycle < activeScript.cycle || kOver < targetOver - 1) this.scriptOverAi.delete(k);
+      }
+    }
+    this.scriptOverAi.set(key, entry);
+
+    const outcomes = overItems.map((it) => ({
+      batsmanRuns: Number(it.delivery.batsmanRuns || 0),
+      extras: Number(it.delivery.extras || 0),
+      extraType: it.delivery.extraType || null,
+      isWicket: Boolean(it.delivery.isWicket),
+      wicketType: it.delivery.wicketType || null,
+    }));
+
+    generateOverCommentaryGemini(outcomes, this.aiOptions)
+      .then((lines) => {
+        lines.forEach((line, idx) => {
+          const item = entry.items[idx];
+          if (!item || !line) return;
+          item.line = line;
+          if (item.ball && !item.applied) {
+            this.applyLateLine(matchId, item);
+          }
+        });
+      })
+      .catch(() => {
+        // Quota, timeout or bad output: keep deterministic commentary bank lines
+      });
+  }
+
+  getScriptOverItem(matchId, activeScript, deliveryIndex) {
+    const d = activeScript?.script?.deliveries?.[deliveryIndex];
+    if (!d) return null;
+    const key = `${matchId}:${activeScript.cycle}:${d.innings || 1}:${d.over || 1}`;
+    const entry = this.scriptOverAi.get(key);
+    if (!entry) return null;
+    return entry.items.find((it) => it.index === deliveryIndex) || null;
   }
 
   setActiveScript(matchId, scriptState) {
@@ -1128,12 +1342,62 @@ class SimulatorManager {
 
     const activeScript = this.activeScripts.get(matchId);
     if (activeScript && activeScript.script && activeScript.nextIndex < activeScript.script.deliveries.length) {
-      const delivery = activeScript.script.deliveries[activeScript.nextIndex];
+      const idx = activeScript.nextIndex;
+      const delivery = activeScript.script.deliveries[idx];
       activeScript.nextIndex += 1;
-      const res = recordBall(this.db, matchId, delivery, this.wsHub, this.aiOptions, this.pushManager);
+
+      // Look ahead for over-batched AI commentary on current and next over
+      if (this.aiCommentaryEnabled()) {
+        this.prepareScriptOverAi(matchId, activeScript, idx);
+        const curInn = delivery.innings || 1;
+        const curOver = delivery.over || 1;
+        if (delivery.ballInOver >= 3 || (idx % 6 === 3)) {
+          let nextOverIdx = idx + 1;
+          while (nextOverIdx < activeScript.script.deliveries.length) {
+            const nd = activeScript.script.deliveries[nextOverIdx];
+            if ((nd.innings || 1) !== curInn || (nd.over || 1) !== curOver) {
+              this.prepareScriptOverAi(matchId, activeScript, nextOverIdx);
+              break;
+            }
+            nextOverIdx += 1;
+          }
+        }
+      }
+
+      const overItem = this.getScriptOverItem(matchId, activeScript, idx);
+      let inputDelivery = delivery;
+      if (overItem && overItem.line) {
+        const rendered = renderAiLine(overItem.line, {
+          over: delivery.over || Math.floor(match.legal_balls / 6) + 1,
+          ballInOver: delivery.ballInOver || (match.legal_balls % 6) + 1,
+          batsman: delivery.batsman,
+          bowler: delivery.bowler,
+        });
+        const restLines = Array.isArray(delivery.commentaryLines) ? delivery.commentaryLines.slice(1) : [];
+        inputDelivery = {
+          ...delivery,
+          commentary: rendered,
+          commentaryLines: [rendered, ...restLines],
+          aiBatched: true,
+        };
+        overItem.applied = true;
+      }
+
+      const res = recordBall(this.db, matchId, inputDelivery, this.wsHub, this.aiOptions, this.pushManager);
+      if (overItem && res && res.ball) {
+        overItem.ball = res.ball;
+      }
       if (res.match.status === 'completed') {
-        const fRow = this.db.prepare('SELECT * FROM fixtures WHERE id = ?').get(activeScript.fixtureId);
-        if (fRow) finalizePastFixtureRow(this.db, fRow);
+        const completedFixtureId = activeScript.fixtureId;
+        // Defer heavy script finalization off the hot tick so tick stays well under 50 ms
+        setImmediate(() => {
+          try {
+            const fRow = this.db.prepare('SELECT * FROM fixtures WHERE id = ?').get(completedFixtureId);
+            if (fRow) finalizePastFixtureRow(this.db, fRow);
+          } catch {
+            // ignore if DB closed
+          }
+        });
         // Advance seamlessly to next slot fixture on the very next tick
         const nextRow = this.db
           .prepare("SELECT * FROM fixtures WHERE status = 'upcoming' ORDER BY day ASC, slot ASC LIMIT 1")
@@ -1190,6 +1454,7 @@ class SimulatorManager {
 
 module.exports = {
   resolveMatch,
+  getInningsTeams,
   getPredictableOver,
   getBucketForRuns,
   scoreBucketPoints,

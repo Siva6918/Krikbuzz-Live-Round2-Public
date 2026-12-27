@@ -52,10 +52,19 @@ function initDb(dbPath) {
       innings1_runs INTEGER,
       innings1_wickets INTEGER,
       innings1_legal_balls INTEGER,
+      innings1_team TEXT,
+      innings1_team_short TEXT,
+      innings2_team TEXT,
+      innings2_team_short TEXT,
       target INTEGER,
       result_text TEXT,
       toss_text TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS match_sequences (
+      match_id INTEGER PRIMARY KEY,
+      last_seq INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS fixtures (
@@ -175,6 +184,47 @@ function initDb(dbPath) {
   if (!matchCols.includes('toss_text')) {
     db.exec('ALTER TABLE matches ADD COLUMN toss_text TEXT;');
   }
+  const additiveMatchCols = [
+    ['innings1_team', 'TEXT'],
+    ['innings1_team_short', 'TEXT'],
+    ['innings2_team', 'TEXT'],
+    ['innings2_team_short', 'TEXT'],
+  ];
+  for (const [col, type] of additiveMatchCols) {
+    if (!matchCols.includes(col)) {
+      db.exec(`ALTER TABLE matches ADD COLUMN ${col} ${type};`);
+    }
+  }
+  // Backfill authoritative innings teams for existing rows without guessing on future reads
+  db.exec(`
+    UPDATE matches
+    SET innings1_team = CASE WHEN innings = 2 THEN bowling_team ELSE batting_team END,
+        innings2_team = CASE WHEN innings = 2 THEN batting_team ELSE bowling_team END,
+        innings1_team_short = CASE
+          WHEN (CASE WHEN innings = 2 THEN bowling_team ELSE batting_team END) = team_b THEN team_b_short
+          ELSE team_a_short
+        END,
+        innings2_team_short = CASE
+          WHEN (CASE WHEN innings = 2 THEN batting_team ELSE bowling_team END) = team_b THEN team_b_short
+          ELSE team_a_short
+        END
+    WHERE innings1_team IS NULL OR innings2_team IS NULL;
+  `);
+
+  // Ensure durable match_sequences is backfilled from existing balls (never lowers an existing counter)
+  db.exec(`
+    INSERT INTO match_sequences (match_id, last_seq)
+    SELECT m.id, COALESCE((SELECT MAX(b.seq) FROM balls b WHERE b.match_id = m.id), 0)
+    FROM matches m
+    WHERE NOT EXISTS (SELECT 1 FROM match_sequences s WHERE s.match_id = m.id);
+  `);
+  db.exec(`
+    UPDATE match_sequences
+    SET last_seq = MAX(
+      last_seq,
+      COALESCE((SELECT MAX(b.seq) FROM balls b WHERE b.match_id = match_sequences.match_id), 0)
+    );
+  `);
   const ballCols = db.prepare('PRAGMA table_info(balls)').all().map((c) => c.name);
   if (!ballCols.includes('cycle')) {
     db.exec('ALTER TABLE balls ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;');
@@ -275,8 +325,9 @@ function seedDatabase(db) {
       INSERT INTO matches (
         slug, cycle, title, team_a, team_b, team_a_short, team_b_short, venue, format,
         max_overs, status, innings, batting_team, bowling_team,
+        innings1_team, innings1_team_short, innings2_team, innings2_team_short,
         runs, wickets, legal_balls, current_over
-      ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     // Match 1: Live 35-Over ('demo') with 1 completed over (6 balls) using fictional players
@@ -294,12 +345,17 @@ function seedDatabase(db) {
       1,
       'Royal Strikers',
       'Coastal Titans',
+      'Royal Strikers',
+      'RST',
+      'Coastal Titans',
+      'CTI',
       9,
       0,
       6,
       2
     );
     const match1Id = Number(m1.lastInsertRowid);
+    db.prepare('INSERT OR REPLACE INTO match_sequences (match_id, last_seq) VALUES (?, 6)').run(match1Id);
 
     const seedBalls = [
       { seq: 1, over: 1, ball: 1, bat: 'Aarav Kulkarni', nonStriker: 'Devansh Rao', bowl: 'Nakul Bhasin', runs: 1, bRuns: 1, extras: 0, extraType: null, legal: 1, wkt: 0, wktType: null, shot: 'deep square leg', line: 'middle and leg', length: 'good length', comm: '0.1: Nakul Bhasin to Aarav Kulkarni, 1 run — tucked neatly off the pads to deep square leg.' },
@@ -346,7 +402,7 @@ function seedDatabase(db) {
     }
 
     // Match 2: Second ready 35-over match
-    insertMatch.run(
+    const m2 = insertMatch.run(
       'match-2',
       'Northern Knights vs Deccan Chargers — Match 13',
       'Northern Knights',
@@ -360,11 +416,16 @@ function seedDatabase(db) {
       1,
       'Northern Knights',
       'Deccan Chargers',
+      'Northern Knights',
+      'NKN',
+      'Deccan Chargers',
+      'DCH',
       0,
       0,
       0,
       1
     );
+    db.prepare('INSERT OR REPLACE INTO match_sequences (match_id, last_seq) VALUES (?, 0)').run(Number(m2.lastInsertRowid));
   }
 }
 
