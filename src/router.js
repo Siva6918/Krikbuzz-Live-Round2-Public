@@ -180,7 +180,7 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
-function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushManager = null }) {
+function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushManager = null, redisBus = null }) {
   // Per-user sliding window for chat rate limiting: 5 messages per 10 seconds
   const chatTimestamps = new Map();
   // Per-IP sliding windows for auth (25 / 60s), ask (15 / 60s), and push subscribe (10 / 60s)
@@ -221,9 +221,20 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushMan
     const method = req.method.toUpperCase();
 
     try {
-      // Health check
+      // Health check (strict contract: { status: "ok" })
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, { status: 'ok' });
+      }
+
+      // Realtime cluster / Redis Pub/Sub status (additive)
+      if (method === 'GET' && pathname === '/api/realtime/status') {
+        const busStatus = redisBus
+          ? redisBus.getStatus()
+          : { enabled: false, mode: 'local', connected: false, isLeader: true };
+        return sendJson(res, 200, {
+          ...busStatus,
+          ws: wsHub ? wsHub.getEventLoopStats() : null,
+        });
       }
 
       // AI status disclosure

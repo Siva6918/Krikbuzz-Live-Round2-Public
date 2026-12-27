@@ -386,7 +386,7 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
         reqJson('/api/matches/1/chat', {
           method: 'POST',
           headers: { Authorization: `Bearer ${fan2Token}` },
-          body: JSON.stringify({ text: `Concurrent cheer ${idx}` }),
+          body: JSON.stringify({ text: `Go team, great shot ${idx}!` }),
         })
       )
     );

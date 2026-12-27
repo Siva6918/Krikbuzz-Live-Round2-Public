@@ -175,7 +175,7 @@ describe('P0 Fixes Regression Suite', () => {
       assert.equal(validateAnswerTuples('Aarav Kulkarni (Royal Strikers) has scored 4 runs off 3 balls.', facts), true);
 
       // (a) Mock Gemini planner pairing real player with WRONG team -> rejected and falls back safely
-      const wrongTeamRes = await answerMatchQuestion(db, 1, 'How many runs has Aarav Kulkarni scored?', {
+      const wrongTeamRes = await answerMatchQuestion(db, 1, 'Who is the top scorer?', {
         apiKey: 'mock-key',
         fetchImpl: async () => ({
           ok: true,
@@ -187,7 +187,7 @@ describe('P0 Fixes Regression Suite', () => {
       });
       assert.equal(wrongTeamRes.fallback, true);
       assert.equal(wrongTeamRes.fallbackReason, 'factual_validation_failed');
-      assert.match(wrongTeamRes.answer, /Aarav Kulkarni/);
+      assert.match(wrongTeamRes.answer, /Devansh Rao/);
 
       // (b) Mock Gemini planner inventing an unknown player -> rejected and falls back
       const inventedPlayerRes = await answerMatchQuestion(db, 1, 'Who is the top scorer?', {

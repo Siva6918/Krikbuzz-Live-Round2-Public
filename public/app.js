@@ -1,6 +1,8 @@
 import {
   saveSnapshot,
   loadSnapshot,
+  saveMatchCycleSnapshot,
+  loadMatchCycleSnapshot,
   saveUser,
   loadUser,
   clearUser,
@@ -34,6 +36,13 @@ const state = {
   ws: null,
   reconnectTimer: null,
   soundEnabled: false,
+  voiceEnabled: false,
+  localAlertsEnabled: false,
+  alertTopics: new Set(['wicket', 'milestone', 'innings_end', 'result']),
+  audioCtx: null,
+  lastSpokenSeq: 0,
+  insights: null,
+  insightsReqSeq: 0,
   hapticsEnabled: true,
   activeTab: 'live',
   scheduleDay: 'today',
@@ -184,7 +193,11 @@ function renderScoreboard() {
   $('bowlingTeamCrest').src = crestUrl(bowlingTeam);
   $('tossSummaryLine').textContent = m.tossText || m.toss_text || '35-over League Fixture';
 
-  const scoreStr = `${m.runs ?? 0}/${m.wickets ?? 0}`;
+  const maxOvers = Number(m.maxOvers || 35);
+  const legalBalls = Number(m.legalBalls ?? m.legal_balls ?? 0);
+  const currentOverIdx = Math.floor(legalBalls / 6);
+  const ballInCurrentOv = legalBalls % 6;
+  const scoreStr = `${m.runs ?? 0} / ${m.wickets ?? 0}`;
   const scoreEl = $('liveScore');
   if (scoreEl.textContent !== scoreStr) {
     scoreEl.textContent = scoreStr;
@@ -193,47 +206,71 @@ function renderScoreboard() {
     scoreEl.classList.add('odometer-bump');
   }
 
-  const legalBalls = Number(m.legalBalls ?? m.legal_balls ?? 0);
-  const ovStr = m.overs ? `${m.overs} ov` : `${Math.floor(legalBalls / 6)}.${legalBalls % 6} ov`;
-  $('liveOvers').textContent = ovStr;
+  $('liveOvers').textContent = `${currentOverIdx}.${ballInCurrentOv} / ${maxOvers} Ov`;
 
-  const crr = m.runRate != null ? Number(m.runRate).toFixed(2) : (legalBalls > 0 ? ((Number(m.runs || 0) * 6) / legalBalls).toFixed(2) : '0.00');
-  $('liveRr').textContent = `CRR ${crr}`;
+  const crrVal = m.runRate != null ? Number(m.runRate) : (legalBalls > 0 ? (Number(m.runs || 0) * 6) / legalBalls : 0);
+  $('liveRr').textContent = `CRR: ${crrVal.toFixed(2)}`;
 
   const oppChip = $('opponentScoreChip');
+  const oppOvers = $('opponentOversTag');
   if (isInnings2 && m.target) {
-    oppChip.classList.remove('hidden');
-    oppChip.textContent = `1st Inn: ${m.innings1Runs ?? (Number(m.target) - 1)}/${m.innings1Wickets ?? ''}`;
+    oppChip.textContent = `${m.innings1Runs ?? (Number(m.target) - 1)} / ${m.innings1Wickets ?? 0}`;
+    if (oppOvers) oppOvers.textContent = `(${m.innings1Overs || maxOvers} Ov)`;
   } else {
-    oppChip.classList.add('hidden');
+    oppChip.textContent = 'BOWLING';
+    if (oppOvers) oppOvers.textContent = `${maxOvers} Ov`;
   }
 
-  // Chase strip
+  // Chase strip & centered status
   const chaseStrip = $('chaseStrip');
+  const rrrEl = $('rrrText');
+  const tossEl = $('tossSummaryLine');
   if (isInnings2 && m.target) {
     chaseStrip.classList.remove('hidden');
-    const maxBalls = Number(m.maxOvers || 35) * 6;
+    if (tossEl) tossEl.classList.add('hidden');
+    const maxBalls = maxOvers * 6;
     const remBalls = Math.max(0, maxBalls - legalBalls);
     const needed = Math.max(0, Number(m.target) - Number(m.runs || 0));
     const rrr = m.requiredRunRate != null ? Number(m.requiredRunRate).toFixed(2) : (remBalls > 0 ? ((needed * 6) / remBalls).toFixed(2) : '0.00');
-    $('needText').textContent = needed > 0 ? `Need ${needed} off ${remBalls}` : 'Target reached';
-    $('rrrText').innerHTML = `RRR ${rrr} <em class="estimate-tag">estimate</em>`;
+    $('needText').textContent = needed > 0
+      ? `${battingTeam} need ${needed} runs off ${remBalls} balls · Target ${m.target}`
+      : `${battingTeam} reached Target ${m.target}`;
+    if (rrrEl) {
+      rrrEl.classList.remove('hidden');
+      rrrEl.textContent = `REQ: ${rrr}`;
+    }
     const pressure = Math.min(100, Math.max(8, Math.round((Number(rrr) / 14) * 100)));
     $('pressureBarFill').style.width = `${pressure}%`;
   } else {
     chaseStrip.classList.add('hidden');
+    if (tossEl) tossEl.classList.remove('hidden');
+    if (rrrEl) rrrEl.classList.add('hidden');
+  }
+
+  // Authoritative server-derived lower-third + Extras + Projected (estimate)
+  const serverIns = state.insights && Number(state.insights.cycle) === Number(m.cycle || 1) && Number(state.insights.innings) === Number(m.innings || 1)
+    ? state.insights
+    : null;
+  const projEl = $('projScoreChip');
+  if (projEl) {
+    const proj = legalBalls > 0 ? Math.round(crrVal * maxOvers) : 0;
+    projEl.textContent = `Proj*: ${proj}`;
+    projEl.title = 'Projected score estimate at current run rate';
+  }
+  const extrasEl = $('extrasChip');
+  if (extrasEl) {
+    const exTotal = serverIns?.extras ?? state.balls
+      .filter((b) => Number(b.innings || 1) === Number(m.innings || 1))
+      .reduce((s, b) => s + Number(b.extras || 0), 0);
+    extrasEl.textContent = `Extras: ${exTotal}`;
   }
 
   // Powerplay & Free Hit
-  const currentOver = Number(m.currentOver || Math.floor(legalBalls / 6) + 1);
+  const currentOver = Number(m.currentOver || currentOverIdx + 1);
   $('powerplayBadge').classList.toggle('hidden', currentOver > 6);
   const latestBall = state.balls[0];
   $('freeHitBadge').classList.toggle('hidden', !(latestBall && (latestBall.isFreeHit || latestBall.is_free_hit)));
 
-  // Lower-third batters & bowler — prefer authoritative server-derived insights (computed from ALL cycle balls)
-  const serverIns = state.insights && Number(state.insights.cycle) === Number(m.cycle || 1) && Number(state.insights.innings) === Number(m.innings || 1)
-    ? state.insights
-    : null;
   const curInningsBalls = state.balls.filter((b) => Number(b.innings || 1) === Number(m.innings || 1)).slice().reverse();
   const { batters, bowlers, lastWicket: clientLastWicket } = computeBattingAndBowlingFromBalls(curInningsBalls);
   const strikerName = latestBall?.batsman || latestBall?.batter || serverIns?.activeBatters?.[0]?.name || 'Striker';
@@ -244,8 +281,8 @@ function renderScoreboard() {
   const srvNonStriker = serverIns?.activeBatters?.find((p) => p.name === nonStrikerName);
   const srvBowler = serverIns?.currentBowler?.name === bowlerName ? serverIns.currentBowler : null;
 
-  const stStats = srvStriker || batters.get(strikerName) || { runs: 0, balls: 0 };
-  const nstStats = srvNonStriker || batters.get(nonStrikerName) || { runs: 0, balls: 0 };
+  const stStats = srvStriker || batters.get(strikerName) || { runs: 0, balls: 0, fours: 0, sixes: 0 };
+  const nstStats = srvNonStriker || batters.get(nonStrikerName) || { runs: 0, balls: 0, fours: 0, sixes: 0 };
   const bwStats = srvBowler
     ? { runs: srvBowler.runs, balls: srvBowler.legalBalls || 0, wickets: srvBowler.wickets, overs: srvBowler.overs }
     : (bowlers.get(bowlerName) || { runs: 0, balls: 0, wickets: 0 });
@@ -253,21 +290,42 @@ function renderScoreboard() {
   const stSr = stStats.balls > 0 ? ((stStats.runs / stStats.balls) * 100).toFixed(1) : '0.0';
   const nstSr = nstStats.balls > 0 ? ((nstStats.runs / nstStats.balls) * 100).toFixed(1) : '0.0';
   $('strikerName').textContent = `${strikerName}*`;
-  $('strikerFigs').textContent = `${stStats.runs} (${stStats.balls}) · SR ${stSr}`;
+  $('strikerFigs').textContent = `${stStats.runs} runs (${stStats.balls}b)`;
+  if ($('strikerSub')) $('strikerSub').textContent = `4s: ${stStats.fours ?? 0} · 6s: ${stStats.sixes ?? 0} · SR: ${stSr}`;
   $('nonStrikerName').textContent = nonStrikerName;
-  $('nonStrikerFigs').textContent = `${nstStats.runs} (${nstStats.balls}) · SR ${nstSr}`;
+  $('nonStrikerFigs').textContent = `${nstStats.runs} runs (${nstStats.balls}b)`;
+  if ($('nonStrikerSub')) $('nonStrikerSub').textContent = `4s: ${nstStats.fours ?? 0} · 6s: ${nstStats.sixes ?? 0} · SR: ${nstSr}`;
+
+  const bwOversText = bwStats.overs || `${Math.floor(bwStats.balls / 6)}.${bwStats.balls % 6}`;
+  const bwEcon = bwStats.balls > 0 ? ((bwStats.runs * 6) / bwStats.balls).toFixed(2) : '0.00';
   $('bowlerName').textContent = bowlerName;
-  $('bowlerFigs').textContent = `${bwStats.wickets}-${bwStats.runs} (${bwStats.overs || `${Math.floor(bwStats.balls / 6)}.${bwStats.balls % 6}`})`;
+
+  // This-over tiles & bowler over summary
+  const activeOverNum = latestBall ? Number(latestBall.over ?? latestBall.over_num ?? currentOver) : currentOver;
+  const thisOverBalls = curInningsBalls.filter((b) => Number(b.over ?? b.over_num) === activeOverNum);
+  const ovSummaryTokens = thisOverBalls.slice(-6).map((b) => {
+    const ex = b.extraType || b.extra_type;
+    const tot = Number(b.runs ?? b.runs_total ?? b.runsTotal ?? 0);
+    if (b.isWicket || b.is_wicket) return 'W';
+    if (ex === 'wide') return 'Wd';
+    if (ex === 'noball') return 'Nb';
+    return String(tot);
+  });
+  $('bowlerFigs').textContent = `${bwOversText} - ${bwStats.runs} - ${bwStats.wickets} (Econ: ${bwEcon})${ovSummaryTokens.length ? ` · This over: ${ovSummaryTokens.join(' · ')}` : ''}`;
+
   const pShip = serverIns?.partnership || { runs: stStats.runs + nstStats.runs, balls: stStats.balls + nstStats.balls };
-  $('partnershipText').textContent = `P'ship: ${pShip.runs} (${pShip.balls})`;
+  const pRr = pShip.balls > 0 ? ` · RR: ${((pShip.runs * 6) / pShip.balls).toFixed(1)}` : '';
+  $('partnershipText').textContent = `P'ship: ${pShip.runs} runs (${pShip.balls}b)${pRr}`;
   const lwText = serverIns?.lastWicket
     ? `${serverIns.lastWicket.batsman} (${serverIns.lastWicket.wicketType} b ${serverIns.lastWicket.bowler}, ${serverIns.lastWicket.over})`
     : clientLastWicket;
   $('lastWicketText').textContent = lwText ? `Last W: ${lwText}` : '';
 
-  // This-over dots
-  const activeOverNum = latestBall ? Number(latestBall.over ?? latestBall.over_num ?? currentOver) : currentOver;
-  const thisOverBalls = curInningsBalls.filter((b) => Number(b.over ?? b.over_num) === activeOverNum);
+  if ($('overLabelText')) $('overLabelText').textContent = `Over ${activeOverNum}:`;
+  if ($('nextBallBadge')) {
+    const nextLegal = ballInCurrentOv + 1;
+    $('nextBallBadge').textContent = `${currentOverIdx}.${nextLegal > 6 ? 1 : nextLegal}`;
+  }
   const dotsWrap = $('overDots');
   dotsWrap.innerHTML = '';
   for (const b of thisOverBalls.slice(-8)) {
@@ -428,8 +486,202 @@ function advanceContiguousCursor(seq) {
   // Never advance state.lastSeq across a gap — wait for contiguous replay
 }
 
+function ensureAudioContext() {
+  if (!state.audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) state.audioCtx = new Ctx();
+  }
+  if (state.audioCtx && state.audioCtx.state === 'suspended') {
+    state.audioCtx.resume().catch(() => {});
+  }
+  return state.audioCtx;
+}
+
+function playScoreSound(kind) {
+  if (!state.soundEnabled) return;
+  try {
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const pattern =
+      kind === 'six'
+        ? { type: 'triangle', notes: [523.25, 659.25, 783.99, 1046.5], step: 0.085, dur: 0.28, gain: 0.13 }
+        : kind === 'four'
+        ? { type: 'triangle', notes: [440, 554.37, 659.25], step: 0.08, dur: 0.22, gain: 0.11 }
+        : kind === 'milestone'
+        ? { type: 'triangle', notes: [523.25, 659.25, 783.99, 987.77, 1046.5], step: 0.09, dur: 0.34, gain: 0.14 }
+        : kind === 'wicket'
+        ? { type: 'sawtooth', notes: [349.23, 261.63, 174.61], step: 0.11, dur: 0.3, gain: 0.085 }
+        : { type: 'sine', notes: [587.33, 739.99], step: 0.07, dur: 0.18, gain: 0.09 };
+    pattern.notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = pattern.type;
+      const t0 = now + idx * pattern.step;
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(pattern.gain, t0 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + pattern.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + pattern.dur + 0.02);
+    });
+  } catch {
+    // ignore WebAudio restrictions
+  }
+}
+
+function pickPreferredVoice() {
+  try {
+    const voices = window.speechSynthesis.getVoices() || [];
+    return (
+      voices.find((v) => /en[-_]IN/i.test(v.lang)) ||
+      voices.find((v) => /en[-_]GB/i.test(v.lang)) ||
+      voices.find((v) => /en[-_]US/i.test(v.lang)) ||
+      voices.find((v) => /^en/i.test(v.lang)) ||
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+function speakScoreText(phrase) {
+  if (!state.voiceEnabled || !('speechSynthesis' in window) || !phrase) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(phrase);
+    const voice = pickPreferredVoice();
+    if (voice) utter.voice = voice;
+    utter.lang = voice?.lang || 'en-IN';
+    utter.rate = 1.04;
+    utter.pitch = 1.0;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // ignore speech synthesis restrictions
+  }
+}
+
+function sendLocalMatchNotification(title, body, topic) {
+  if (!state.localAlertsEnabled) return;
+  if (topic && !state.alertTopics.has(topic)) return;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    if (navigator.serviceWorker?.controller) {
+      navigator.serviceWorker.ready
+        .then((reg) =>
+          reg.showNotification(title, {
+            body,
+            icon: '/icons/icon-192.png',
+            badge: '/icons/icon-192.png',
+            tag: `krikbuzz-${topic || 'match'}`,
+          })
+        )
+        .catch(() => {
+          new Notification(title, { body, icon: '/icons/icon-192.png' });
+        });
+    } else {
+      new Notification(title, { body, icon: '/icons/icon-192.png' });
+    }
+  } catch {
+    // ignore notification errors
+  }
+}
+
+function announceBallVoice(ball) {
+  if (!ball) return;
+  const seq = Number(ball.seq || 0);
+  if (seq && seq <= state.lastSpokenSeq) return;
+  state.lastSpokenSeq = seq;
+
+  const m = state.match;
+  const isW = Boolean(ball.isWicket || ball.is_wicket);
+  const batRuns = Number(ball.batsmanRuns ?? ball.runs_bat ?? ball.runsBat ?? 0);
+  const tot = Number(ball.runs ?? ball.runs_total ?? ball.runsTotal ?? 0);
+  const ex = ball.extraType || ball.extra_type;
+  const ovNum = Number(ball.over ?? ball.over_num ?? m?.currentOver ?? 1);
+  const isOverEnd = ball.isLegal !== false && Number(ball.ballInOver ?? ball.ball_in_over) === 6;
+  const batter = ball.batsman || ball.batter || 'Batter';
+  const wicketType = ball.wicketType || ball.wicket_type || 'out';
+  const scoreText = m
+    ? `${m.battingTeam || 'Batting side'} ${m.runs ?? 0} for ${m.wickets ?? 0} in ${m.overs || '0.0'} overs.`
+    : '';
+
+  let chaseSuffix = '';
+  if (m && Number(m.innings) === 2 && m.target) {
+    const needed = Math.max(0, Number(m.target) - Number(m.runs || 0));
+    const remBalls = Math.max(0, Number(m.maxOvers || 35) * 6 - Number(m.legalBalls || 0));
+    chaseSuffix = needed > 0 ? ` ${needed} needed off ${remBalls} balls.` : ' Target reached.';
+  }
+
+  // Detect 50 / 100 milestone from authoritative liveState if available
+  const activeBat = ball.liveState?.activeBatters?.find((p) => p.name === batter);
+  const prevBatRuns = activeBat ? activeBat.runs - batRuns : -1;
+  const hitHundred = activeBat && prevBatRuns < 100 && activeBat.runs >= 100;
+  const hitFifty = activeBat && prevBatRuns < 50 && activeBat.runs >= 50 && !hitHundred;
+
+  let phrase = '';
+  if (isW) {
+    phrase = `Wicket! ${batter} is out, ${wicketType}. ${scoreText}${chaseSuffix}`;
+    sendLocalMatchNotification(`WICKET! ${m?.battingTeamShort || ''}`, `${batter} (${wicketType}) · ${scoreText}`, 'wicket');
+  } else if (hitHundred) {
+    phrase = `Century! Magnificent hundred for ${batter}! ${scoreText}${chaseSuffix}`;
+    playScoreSound('milestone');
+    sendLocalMatchNotification(`100 for ${batter}!`, scoreText, 'milestone');
+  } else if (hitFifty) {
+    phrase = `Fifty! Half century up for ${batter}! ${scoreText}${chaseSuffix}`;
+    playScoreSound('milestone');
+    sendLocalMatchNotification(`50 for ${batter}!`, scoreText, 'milestone');
+  } else if (batRuns === 6) {
+    phrase = `Maximum! Huge six by ${batter}. ${scoreText}${chaseSuffix}`;
+    sendLocalMatchNotification(`SIX! ${batter}`, scoreText, 'boundary');
+  } else if (batRuns === 4) {
+    phrase = `Boundary! Four runs by ${batter}. ${scoreText}${chaseSuffix}`;
+    sendLocalMatchNotification(`FOUR! ${batter}`, scoreText, 'boundary');
+  } else if (isOverEnd) {
+    const crr = m?.runRate != null ? ` Run rate ${Number(m.runRate).toFixed(1)}.` : '';
+    phrase = `End of over ${ovNum}. ${scoreText}${crr}${chaseSuffix}`;
+  } else if (ex === 'noball') {
+    phrase = `No ball. Free hit coming up.`;
+  } else if (ex === 'wide') {
+    phrase = `Wide ball.`;
+  } else if (tot > 0) {
+    phrase = `${tot} run${tot === 1 ? '' : 's'} by ${batter}.`;
+  } else {
+    return;
+  }
+
+  speakScoreText(phrase);
+}
+
+function applyLiveState(ls) {
+  if (!ls || typeof ls !== 'object') return;
+  const curCycle = Number(state.match?.cycle || ls.cycle || 1);
+  if (Number(ls.cycle || curCycle) < curCycle) return;
+  if (
+    state.insights &&
+    Number(state.insights.cycle || 0) === Number(ls.cycle || 0) &&
+    Number(ls.seq || 0) > 0 &&
+    Number(state.insights.seq || 0) > Number(ls.seq || 0)
+  ) {
+    return;
+  }
+  state.insights = {
+    ...(state.insights && Number(state.insights.cycle) === Number(ls.cycle) && Number(state.insights.innings) === Number(ls.innings)
+      ? state.insights
+      : {}),
+    ...ls,
+  };
+}
+
 function handleIncomingBall(ball, isLive = true) {
-  if (!ball || state.balls.some((x) => x.seq === ball.seq)) return;
+  if (!ball) return;
+  if (ball.liveState) applyLiveState(ball.liveState);
+  if (state.balls.some((x) => x.seq === ball.seq)) {
+    renderScoreboard();
+    return;
+  }
   state.balls.unshift(ball);
   state.balls.sort((a, b) => Number(b.seq) - Number(a.seq));
   if (state.balls.length > 180) state.balls.length = 180;
@@ -440,13 +692,32 @@ function handleIncomingBall(ball, isLive = true) {
     const isW = Boolean(ball.isWicket || ball.is_wicket);
     const batRuns = Number(ball.batsmanRuns ?? ball.runs_bat ?? ball.runsBat ?? 0);
     const batter = ball.batsman || ball.batter || 'Batter';
-    if (isW) triggerCinematicReveal('wicket', 'OUT!', `${batter} departs`);
-    else if (batRuns === 6) triggerCinematicReveal('six', '6', `${batter} launches a maximum!`);
-    else if (batRuns === 4) triggerCinematicReveal('four', '4', `Cracking boundary by ${batter}`);
-    // Refresh authoritative lower-third aggregates on wickets or end of over
-    if (isW || (ball.isLegal !== false && Number(ball.ballInOver) === 6)) {
+    const isOverEnd = ball.isLegal !== false && Number(ball.ballInOver ?? ball.ball_in_over) === 6;
+    if (isW) {
+      triggerCinematicReveal('wicket', 'OUT!', `${batter} departs`);
+      playScoreSound('wicket');
+    } else if (batRuns === 6) {
+      triggerCinematicReveal('six', '6', `${batter} launches a maximum!`);
+      playScoreSound('six');
+    } else if (batRuns === 4) {
+      triggerCinematicReveal('four', '4', `Cracking boundary by ${batter}`);
+      playScoreSound('four');
+    } else if (isOverEnd) {
+      playScoreSound('over');
+    }
+    announceBallVoice(ball);
+    // Fallback authoritative refresh only if liveState was not attached to this delivery
+    if (!ball.liveState && (isW || isOverEnd)) {
+      const reqId = ++state.insightsReqSeq;
+      const reqCycle = Number(state.match?.cycle || 1);
       apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/insights`)
-        .then((res) => { state.insights = res.insights || res; renderScoreboard(); })
+        .then((res) => {
+          const ins = res.insights || res;
+          if (reqId !== state.insightsReqSeq) return;
+          if (Number(ins.cycle || reqCycle) !== Number(state.match?.cycle || reqCycle)) return;
+          state.insights = ins;
+          renderScoreboard();
+        })
         .catch(() => {});
     }
   }
@@ -465,6 +736,9 @@ function resetCycleState(newCycle) {
   state.lastCycle = newCycle;
   state.balls = [];
   state.oldestSeq = 0;
+  state.insights = null;
+  state.insightsReqSeq += 1;
+  state.lastSpokenSeq = 0;
   state.predictions = [];
   state.selectedBucket = null;
   document.querySelectorAll('.flip-bucket-card').forEach((b) => {
@@ -561,7 +835,16 @@ async function loadInitialMatch() {
       $('stadiumHeroImg').src = STADIUM_IMAGES[heroIdx];
     }
 
-    const ballsRes = await apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/balls?since=0&limit=60`);
+    const [ballsRes, insRes] = await Promise.all([
+      apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/balls?since=0&limit=60`),
+      apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/insights`).catch(() => null),
+    ]);
+    if (insRes) {
+      const ins = insRes.insights || insRes;
+      if (!state.match || Number(ins.cycle || state.match.cycle) === Number(state.match.cycle)) {
+        state.insights = ins;
+      }
+    }
     const list = (ballsRes.balls || []).slice().reverse();
     state.balls = list;
     state.lastSeq = list.length ? Math.max(...list.map((b) => Number(b.seq))) : 0;
@@ -570,17 +853,26 @@ async function loadInitialMatch() {
     renderScoreboard();
     renderBallFeed();
     updatePredictionLockUi();
-    await saveSnapshot({ match: state.match, balls: state.balls.slice(0, 60), updatedAt: Date.now() }).catch(() => {});
+    await saveMatchCycleSnapshot(state.match?.id || 1, state.match?.cycle || 1, {
+      match: state.match,
+      balls: state.balls.slice(0, 60),
+      insights: state.insights,
+      updatedAt: Date.now(),
+    }).catch(() => {});
   } catch {
-    const snap = await loadSnapshot().catch(() => null);
+    const snap = (await loadMatchCycleSnapshot(state.match?.id || 1, state.match?.cycle).catch(() => null)) || (await loadSnapshot().catch(() => null));
     if (snap?.match) {
       state.match = snap.match;
       state.balls = snap.balls || [];
+      if (snap.insights) state.insights = snap.insights;
+      if (snap.scorecard) renderScorecard(snap.scorecard);
+      if (snap.insights) renderInsightsStrip(snap.insights);
+      if (snap.summaries) renderInningsSummaries(snap.summaries);
       renderScoreboard();
       renderBallFeed();
       const timeLabel = formatOfflineTime(snap.updatedAt);
       const textEl = $('offlineBannerText');
-      if (textEl) textEl.textContent = timeLabel ? `Offline, last updated ${timeLabel}` : 'Offline — showing cached data';
+      if (textEl) textEl.textContent = timeLabel ? `Offline — last updated ${timeLabel}` : 'Offline — showing cached data';
     }
     setConnectivity('offline');
   }
@@ -612,6 +904,7 @@ function connectWebSocket() {
         reconcileAllPanels().catch(() => {});
       }
       state.match = msg.match;
+      if (msg.liveState) applyLiveState(msg.liveState);
       renderScoreboard();
       updatePredictionLockUi();
     } else if (msg.type === 'ball') {
@@ -622,6 +915,9 @@ function connectWebSocket() {
           reconcileAllPanels().catch(() => {});
         }
         state.match = msg.match;
+      }
+      if (msg.liveState && !ballObj.liveState) {
+        ballObj.liveState = msg.liveState;
       }
       handleIncomingBall(ballObj, true);
       updatePredictionLockUi();
@@ -652,13 +948,21 @@ function connectWebSocket() {
       setTimeout(() => $('tossOverlay').classList.add('hidden'), 5000);
       reconcileAllPanels().catch(() => {});
     } else if (msg.type === 'innings_break') {
-      $('breakOverlayText').textContent = `${msg.summary || 'First innings complete'} · Target: ${msg.target}`;
+      const breakMsg = `${msg.summary || 'First innings complete'} · Target: ${msg.target}`;
+      $('breakOverlayText').textContent = breakMsg;
       $('breakOverlay').classList.remove('hidden');
+      playScoreSound('milestone');
+      speakScoreText(`Innings break. Target is ${msg.target} runs.`);
+      sendLocalMatchNotification('Innings Break', breakMsg, 'innings_end');
       setTimeout(() => $('breakOverlay').classList.add('hidden'), 6000);
     } else if (msg.type === 'fixture_end') {
-      $('resultOverlayText').textContent = msg.resultText || 'Match finished';
+      const resMsg = msg.resultText || 'Match finished';
+      $('resultOverlayText').textContent = resMsg;
       $('potmOverlayText').textContent = msg.playerOfMatch ? `Player of the Match: ${msg.playerOfMatch.name}` : '';
       $('resultOverlay').classList.remove('hidden');
+      playScoreSound('milestone');
+      speakScoreText(`Match complete. ${resMsg}.`);
+      sendLocalMatchNotification('Match Result', resMsg, 'result');
       setTimeout(() => $('resultOverlay').classList.add('hidden'), 6500);
     } else if (msg.type === 'leaderboard') {
       state.leaderboard = msg.leaderboard || [];
@@ -790,78 +1094,111 @@ async function openFixtureModal(fxOrCycle) {
   }
 }
 
+function renderInsightsStrip(ins) {
+  const insEl = $('insightsStrip');
+  if (!insEl || !ins) return;
+  const overs = ins.runsPerOver || [];
+  const maxR = Math.max(10, ...overs.map((o) => Number(o.runs || 0)));
+  const bars = overs.slice(-14).map((o, i) => {
+    const h = Math.max(4, Math.round((Number(o.runs || 0) / maxR) * 44));
+    return `<rect x="${i * 22 + 4}" y="${50 - h}" width="16" height="${h}" rx="3" fill="${o.wickets ? '#e11d48' : '#0ea5e9'}" />`;
+  }).join('');
+  insEl.innerHTML = `
+    <div class="micro-label">MATCH INSIGHTS &amp; MANHATTAN (${escapeHtml(ins.battingTeamShort || ins.battingTeam || '')})</div>
+    <p>Top Scorer: <strong>${escapeHtml(ins.topScorer?.name || 'N/A')}</strong> (${ins.topScorer?.runs ?? 0}) · Best Bowler: <strong>${escapeHtml(ins.bestBowler?.name || 'N/A')}</strong> (${ins.bestBowler?.wickets ?? 0}/${ins.bestBowler?.runs ?? 0})</p>
+    <p>Boundary %: <strong>${ins.boundaryRunPct ?? ins.boundaryPct ?? 0}%</strong> · Dot %: <strong>${ins.dotBallPct ?? ins.dotPct ?? 0}%</strong></p>
+    <svg viewBox="0 0 320 56" width="100%" height="56" aria-label="Runs per over chart">${bars}</svg>
+  `;
+}
+
+function renderScorecard(sc) {
+  const cardEl = $('scorecardContent');
+  if (!cardEl || !sc) return;
+  const innHtml = (sc.innings || []).map((inn) => {
+    const batList = inn.batting || inn.batters || [];
+    const bowlList = inn.bowling || inn.bowlers || [];
+    const batRows = batList.map((b) => `
+      <tr>
+        <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(b.name)}</span></td>
+        <td>${b.runs}</td><td>${b.balls}</td><td>${b.fours}</td><td>${b.sixes}</td><td>${b.strikeRate ?? b.sr ?? 0}</td>
+      </tr>`).join('');
+    const bowlRows = bowlList.map((bw) => `
+      <tr>
+        <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(bw.name)}</span></td>
+        <td>${bw.overs}</td><td>${bw.runs}</td><td>${bw.wickets}</td><td>${bw.economy ?? 0}</td>
+      </tr>`).join('');
+    // Use ONLY authoritative server-supplied team name/short — never guess innings 1 = teamA
+    const teamLabel = inn.battingTeam || inn.team || `Innings ${inn.innings}`;
+    const teamShortTag = inn.battingTeamShort || inn.teamShort ? ` (${inn.battingTeamShort || inn.teamShort})` : '';
+    const extrasLine = inn.extras
+      ? `<p class="micro-label" style="margin:6px 0 0;">Extras: ${inn.extras.total} (w ${inn.extras.wides}, nb ${inn.extras.noBalls}, b ${inn.extras.byes}, lb ${inn.extras.legByes})</p>`
+      : '';
+    const fowLine = Array.isArray(inn.fallOfWickets) && inn.fallOfWickets.length > 0
+      ? `<p class="micro-label" style="margin:4px 0 0;">FoW: ${inn.fallOfWickets.map((f) => `${f.score} (${escapeHtml(f.batsman)}, ${f.over})`).join(', ')}</p>`
+      : '';
+    return `
+      <h3>${escapeHtml(teamLabel)}${escapeHtml(teamShortTag)} — ${inn.runs}/${inn.wickets} (${inn.overs})</h3>
+      <div class="scorecard-table-wrap">
+        <table class="scorecard-table">
+          <thead><tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr></thead>
+          <tbody>${batRows}</tbody>
+        </table>
+      </div>
+      ${extrasLine}
+      ${fowLine}
+      ${bowlRows ? `
+      <div class="scorecard-table-wrap">
+        <table class="scorecard-table">
+          <thead><tr><th>Bowler</th><th>O</th><th>R</th><th>W</th><th>Econ</th></tr></thead>
+          <tbody>${bowlRows}</tbody>
+        </table>
+      </div>` : ''}
+    `;
+  }).join('');
+  cardEl.innerHTML = innHtml || '<p>No scorecard data yet.</p>';
+}
+
 async function loadScorecardAndInsights() {
   const cardEl = $('scorecardContent');
+  const reqId = ++state.insightsReqSeq;
+  const reqCycle = Number(state.match?.cycle || 0);
   try {
     const [scRes, insRes, sumRes] = await Promise.all([
       apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/scorecard`),
       apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/insights`),
       apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/summaries`).catch(() => ({ summaries: [] })),
     ]);
-    renderInningsSummaries(sumRes.summaries || []);
-
+    // Ignore stale out-of-order HTTP responses
+    if (reqId !== state.insightsReqSeq) return;
     const ins = insRes.insights || insRes;
-    const insEl = $('insightsStrip');
-    const overs = ins.runsPerOver || [];
-    const maxR = Math.max(10, ...overs.map((o) => Number(o.runs || 0)));
-    const bars = overs.slice(-14).map((o, i) => {
-      const h = Math.max(4, Math.round((Number(o.runs || 0) / maxR) * 44));
-      return `<rect x="${i * 22 + 4}" y="${50 - h}" width="16" height="${h}" rx="3" fill="${o.wickets ? '#e11d48' : '#0ea5e9'}" />`;
-    }).join('');
-    insEl.innerHTML = `
-      <div class="micro-label">MATCH INSIGHTS &amp; MANHATTAN (${escapeHtml(ins.battingTeamShort || ins.battingTeam || '')})</div>
-      <p>Top Scorer: <strong>${escapeHtml(ins.topScorer?.name || 'N/A')}</strong> (${ins.topScorer?.runs ?? 0}) · Best Bowler: <strong>${escapeHtml(ins.bestBowler?.name || 'N/A')}</strong> (${ins.bestBowler?.wickets ?? 0}/${ins.bestBowler?.runs ?? 0})</p>
-      <p>Boundary %: <strong>${ins.boundaryRunPct ?? ins.boundaryPct ?? 0}%</strong> · Dot %: <strong>${ins.dotBallPct ?? ins.dotPct ?? 0}%</strong></p>
-      <svg viewBox="0 0 320 56" width="100%" height="56" aria-label="Runs per over chart">${bars}</svg>
-    `;
+    if (reqCycle && state.match && Number(state.match.cycle) !== reqCycle) return;
+    state.insights = ins;
+    renderInningsSummaries(sumRes.summaries || []);
+    renderInsightsStrip(ins);
+    renderScoreboard();
 
     const sc = scRes.scorecard || scRes;
-    await saveSnapshot({ scorecard: sc, match: state.match, balls: state.balls.slice(0, 60), summaries: sumRes.summaries || [] }).catch(() => {});
-
-    const innHtml = (sc.innings || []).map((inn) => {
-      const batList = inn.batting || inn.batters || [];
-      const bowlList = inn.bowling || inn.bowlers || [];
-      const batRows = batList.map((b) => `
-        <tr>
-          <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(b.name)}</span></td>
-          <td>${b.runs}</td><td>${b.balls}</td><td>${b.fours}</td><td>${b.sixes}</td><td>${b.strikeRate ?? b.sr ?? 0}</td>
-        </tr>`).join('');
-      const bowlRows = bowlList.map((bw) => `
-        <tr>
-          <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(bw.name)}</span></td>
-          <td>${bw.overs}</td><td>${bw.runs}</td><td>${bw.wickets}</td><td>${bw.economy ?? 0}</td>
-        </tr>`).join('');
-      // Use ONLY authoritative server-supplied team name/short — never guess innings 1 = teamA
-      const teamLabel = inn.battingTeam || inn.team || `Innings ${inn.innings}`;
-      const teamShortTag = inn.battingTeamShort || inn.teamShort ? ` (${inn.battingTeamShort || inn.teamShort})` : '';
-      const extrasLine = inn.extras
-        ? `<p class="micro-label" style="margin:6px 0 0;">Extras: ${inn.extras.total} (w ${inn.extras.wides}, nb ${inn.extras.noBalls}, b ${inn.extras.byes}, lb ${inn.extras.legByes})</p>`
-        : '';
-      const fowLine = Array.isArray(inn.fallOfWickets) && inn.fallOfWickets.length > 0
-        ? `<p class="micro-label" style="margin:4px 0 0;">FoW: ${inn.fallOfWickets.map((f) => `${f.score} (${escapeHtml(f.batsman)}, ${f.over})`).join(', ')}</p>`
-        : '';
-      return `
-        <h3>${escapeHtml(teamLabel)}${escapeHtml(teamShortTag)} — ${inn.runs}/${inn.wickets} (${inn.overs})</h3>
-        <div class="scorecard-table-wrap">
-          <table class="scorecard-table">
-            <thead><tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr></thead>
-            <tbody>${batRows}</tbody>
-          </table>
-        </div>
-        ${extrasLine}
-        ${fowLine}
-        ${bowlRows ? `
-        <div class="scorecard-table-wrap">
-          <table class="scorecard-table">
-            <thead><tr><th>Bowler</th><th>O</th><th>R</th><th>W</th><th>Econ</th></tr></thead>
-            <tbody>${bowlRows}</tbody>
-          </table>
-        </div>` : ''}
-      `;
-    }).join('');
-    cardEl.innerHTML = innHtml || '<p>No scorecard data yet.</p>';
+    renderScorecard(sc);
+    await saveMatchCycleSnapshot(state.match?.id || 1, sc.cycle || state.match?.cycle || 1, {
+      scorecard: sc,
+      insights: ins,
+      match: state.match,
+      balls: state.balls.slice(0, 60),
+      summaries: sumRes.summaries || [],
+      updatedAt: Date.now(),
+    }).catch(() => {});
   } catch (err) {
-    const snap = await loadSnapshot().catch(() => null);
+    const snap = (await loadMatchCycleSnapshot(state.match?.id || 1, state.match?.cycle).catch(() => null)) || (await loadSnapshot().catch(() => null));
+    if (snap?.scorecard) {
+      if (snap.summaries) renderInningsSummaries(snap.summaries);
+      if (snap.insights) renderInsightsStrip(snap.insights);
+      renderScorecard(snap.scorecard);
+      const timeLabel = formatOfflineTime(snap.updatedAt);
+      const textEl = $('offlineBannerText');
+      if (textEl) textEl.textContent = timeLabel ? `Offline — last updated ${timeLabel}` : 'Offline — showing cached scorecard';
+      setConnectivity('offline');
+      return;
+    }
     if (snap?.summaries) renderInningsSummaries(snap.summaries);
     if (cardEl) {
       cardEl.innerHTML = `<p class="error-msg">Failed to load scorecard: ${escapeHtml(err.message)}</p><button type="button" class="ghost-chip-btn" id="retryScorecardBtn">Retry</button>`;
@@ -965,30 +1302,47 @@ function vapidKeyBytes(value) {
 }
 
 async function enableMatchAlerts() {
-  if (!state.user || !state.token) {
-    setAlertStatus('Sign in before enabling alerts.');
-    return;
-  }
-  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
-    setAlertStatus('Browser push is unavailable on this device.');
-    return;
-  }
   const topics = Array.from(document.querySelectorAll('#alertSheet input[name="topic"]:checked'), (el) => el.value);
   if (!topics.length) { setAlertStatus('Select at least one alert topic.'); return; }
+  state.alertTopics = new Set(topics);
+  if (!('Notification' in window)) {
+    setAlertStatus('Notifications are not supported in this browser.');
+    return;
+  }
   $('alertEnableBtn').disabled = true;
   let created = null;
   try {
-    // Permission must start during an explicit user gesture, not page load.
+    // Permission starts during an explicit user gesture, works for both web & mobile app.
     const permission = await Notification.requestPermission();
-    if (permission !== 'granted') { setAlertStatus('Notification permission was not granted.'); return; }
-    const config = await apiFetch('/api/push/public-key');
-    if (!config.enabled || !config.publicKey) { setAlertStatus('Match alerts are not available on this server yet.'); return; }
-    const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((_, reject) => setTimeout(() => reject(new Error('Service worker not ready. Reload and retry.')), 10000))]);
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) { sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: vapidKeyBytes(config.publicKey)}); created = sub; }
-    await apiFetch('/api/push/subscribe', {method: 'POST', body: JSON.stringify({subscription: sub.toJSON(), topics})});
-    created = null;
-    setAlertStatus('Match alerts enabled on this device.');
+    if (permission !== 'granted') {
+      setAlertStatus('Notification permission denied. Enable it in browser/site settings.');
+      return;
+    }
+    state.localAlertsEnabled = true;
+    try { localStorage.setItem('krikbuzz_local_alerts', '1'); } catch {}
+
+    // Upgrade to background Web Push automatically if signed in & VAPID configured on server
+    if (state.user && state.token && 'serviceWorker' in navigator && 'PushManager' in window) {
+      const config = await apiFetch('/api/push/public-key').catch(() => ({ enabled: false }));
+      if (config.enabled && config.publicKey) {
+        const reg = await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Service worker not ready.')), 8000)),
+        ]);
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes(config.publicKey) });
+          created = sub;
+        }
+        await apiFetch('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: sub.toJSON(), topics }) });
+        created = null;
+        setAlertStatus('Web & background push alerts enabled on this device.');
+        sendLocalMatchNotification('Krikbuzz Live Alerts On', 'You will get live match alerts here.', 'wicket');
+        return;
+      }
+    }
+    setAlertStatus('Live browser/mobile alerts enabled! (Sign in for background push when VAPID is configured.)');
+    sendLocalMatchNotification('Krikbuzz Live Alerts On', 'Live match alerts are active while Krikbuzz is open.', 'wicket');
   } catch (err) {
     if (created) await created.unsubscribe().catch(() => {});
     setAlertStatus(err.message || 'Unable to enable alerts. Try again.');
@@ -996,14 +1350,18 @@ async function enableMatchAlerts() {
 }
 
 async function disableMatchAlerts() {
+  state.localAlertsEnabled = false;
+  try { localStorage.removeItem('krikbuzz_local_alerts'); } catch {}
   $('alertDisableBtn').disabled = true;
   try {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) { setAlertStatus('No alerts on this device.'); return; }
-    const reg = await navigator.serviceWorker.getRegistration();
-    const sub = await reg?.pushManager.getSubscription();
-    if (!sub) { setAlertStatus('Alerts are already off.'); return; }
-    if (state.token) await apiFetch('/api/push/unsubscribe', {method: 'POST', body: JSON.stringify({endpoint: sub.endpoint})});
-    await sub.unsubscribe();
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = await reg?.pushManager.getSubscription();
+      if (sub) {
+        if (state.token) await apiFetch('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => {});
+        await sub.unsubscribe().catch(() => {});
+      }
+    }
     setAlertStatus('Match alerts turned off.');
   } catch (err) { setAlertStatus(err.message || 'Unable to turn off alerts.'); }
   finally { $('alertDisableBtn').disabled = false; }
@@ -1239,7 +1597,7 @@ function setupEvents() {
     }
   });
 
-  // P1-3: Voice Ask using Web Speech API (hidden if unsupported)
+  // Voice Ask using Web Speech API (en-IN) with transcript review & explicit status states
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   const micBtn = $('askMicBtn');
   if (SpeechRec && micBtn) {
@@ -1248,41 +1606,128 @@ function setupEvents() {
       try {
         const rec = new SpeechRec();
         rec.lang = 'en-IN';
-        rec.interimResults = false;
+        rec.interimResults = true;
         rec.maxAlternatives = 1;
-        $('askStatusMsg').textContent = 'Listening…';
+        micBtn.setAttribute('aria-pressed', 'true');
+        $('askStatusMsg').textContent = 'Listening… speak your match question (en-IN).';
+        let finalTranscript = '';
         rec.onresult = (ev) => {
-          const transcript = ev.results?.[0]?.[0]?.transcript || '';
-          if (transcript) {
-            $('askInput').value = transcript;
-            $('askStatusMsg').textContent = '';
-            $('askForm').requestSubmit();
+          let interim = '';
+          for (let i = ev.resultIndex || 0; i < ev.results.length; i++) {
+            const text = ev.results[i]?.[0]?.transcript || '';
+            if (ev.results[i].isFinal) finalTranscript += text;
+            else interim += text;
+          }
+          const shown = (finalTranscript || interim).trim();
+          if (shown) {
+            $('askInput').value = shown;
+            if (finalTranscript.trim()) {
+              $('askStatusMsg').textContent = `Heard: "${finalTranscript.trim()}" — review or edit, then press Ask.`;
+              $('askInput').focus();
+            } else {
+              $('askStatusMsg').textContent = `Listening… "${shown}"`;
+            }
           }
         };
-        rec.onerror = () => { $('askStatusMsg').textContent = 'Voice input unavailable.'; };
-        rec.onend = () => { if ($('askStatusMsg').textContent === 'Listening…') $('askStatusMsg').textContent = ''; };
+        rec.onerror = (ev) => {
+          const code = ev?.error || 'unknown';
+          const msgMap = {
+            'not-allowed': 'Microphone permission denied — allow mic access or type your question below.',
+            'no-speech': 'No speech detected. Try speaking closer to the microphone or type below.',
+            'audio-capture': 'No microphone detected on this device. You can type your question below.',
+            network: 'Speech recognition requires an active internet connection (Chrome/Edge HTTPS).',
+          };
+          $('askStatusMsg').textContent = msgMap[code] || `Voice input error: ${code}. You can type below.`;
+        };
+        rec.onend = () => {
+          micBtn.setAttribute('aria-pressed', 'false');
+          if ($('askStatusMsg').textContent.startsWith('Listening…') && !finalTranscript.trim()) {
+            $('askStatusMsg').textContent = 'Stopped listening. Tap mic again or type your question below.';
+          }
+        };
         rec.start();
-      } catch {
-        $('askStatusMsg').textContent = 'Voice input unavailable.';
+      } catch (err) {
+        micBtn.setAttribute('aria-pressed', 'false');
+        $('askStatusMsg').textContent = `Voice input unavailable: ${err?.message || 'unsupported browser'}. Type below.`;
       }
     });
+  } else {
+    $('nav-ask')?.addEventListener('click', () => {
+      if (!$('askStatusMsg').textContent) {
+        $('askStatusMsg').textContent = 'Voice input is unsupported in this browser — type your question below.';
+      }
+    }, { once: true });
   }
 
-  // Sound & Haptics
+  // Sound & Voice Commentary Announcer & Haptics
   $('soundToggleBtn').addEventListener('click', () => {
     state.soundEnabled = !state.soundEnabled;
     $('soundToggleBtn').setAttribute('aria-pressed', String(state.soundEnabled));
     $('soundToggleBtn').innerHTML = state.soundEnabled
       ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>'
       : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+    if (state.soundEnabled) playScoreSound('over');
   });
+  const voiceBtn = $('voiceToggleBtn');
+  if (voiceBtn) {
+    voiceBtn.addEventListener('click', () => {
+      if (!('speechSynthesis' in window)) {
+        voiceBtn.title = 'Voice announcer not supported in this browser';
+        return;
+      }
+      state.voiceEnabled = !state.voiceEnabled;
+      voiceBtn.setAttribute('aria-pressed', String(state.voiceEnabled));
+      if (!state.voiceEnabled) {
+        try { window.speechSynthesis.cancel(); } catch {}
+      } else {
+        const m = state.match;
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(
+            m ? `Voice alerts enabled. ${m.battingTeam || ''} ${m.runs ?? 0} for ${m.wickets ?? 0}.` : 'Voice alerts enabled.'
+          );
+          u.lang = 'en-IN';
+          u.rate = 1.05;
+          window.speechSynthesis.speak(u);
+        } catch {}
+      }
+    });
+  }
   $('hapticToggleBtn').addEventListener('click', () => {
     state.hapticsEnabled = !state.hapticsEnabled;
     $('hapticToggleBtn').setAttribute('aria-pressed', String(state.hapticsEnabled));
   });
 
-  // Alerts
-  $('alertSettingsBtn').addEventListener('click', () => $('alertSheet').classList.remove('hidden'));
+  // Alerts & Audio Prefs sync
+  $('alertSettingsBtn').addEventListener('click', () => {
+    const ps = $('prefSoundCheck');
+    const pv = $('prefVoiceCheck');
+    if (ps) ps.checked = state.soundEnabled;
+    if (pv) pv.checked = state.voiceEnabled;
+    $('alertSheet').classList.remove('hidden');
+  });
+  $('prefSoundCheck')?.addEventListener('change', (e) => {
+    if (Boolean(e.target.checked) !== state.soundEnabled) $('soundToggleBtn').click();
+  });
+  $('prefVoiceCheck')?.addEventListener('change', (e) => {
+    if (Boolean(e.target.checked) !== state.voiceEnabled) $('voiceToggleBtn')?.click();
+  });
+  $('testVoiceSoundBtn')?.addEventListener('click', () => {
+    const prevSound = state.soundEnabled;
+    const prevVoice = state.voiceEnabled;
+    state.soundEnabled = true;
+    state.voiceEnabled = true;
+    playScoreSound('six');
+    const m = state.match;
+    speakScoreText(
+      m
+        ? `Krikbuzz Live audio ready. ${m.battingTeam || 'Match'} is ${m.runs ?? 0} for ${m.wickets ?? 0} in ${m.overs || '0.0'} overs.`
+        : 'Krikbuzz Live audio ready.'
+    );
+    setAlertStatus('Played test six chime and Maps-style score voice-over.');
+    state.soundEnabled = prevSound;
+    state.voiceEnabled = prevVoice;
+  });
   $('alertCloseBtn').addEventListener('click', () => $('alertSheet').classList.add('hidden'));
   $('alertEnableBtn').addEventListener('click', enableMatchAlerts);
   $('alertDisableBtn').addEventListener('click', disableMatchAlerts);
@@ -1309,8 +1754,114 @@ function setupEvents() {
       $('authModal').classList.add('hidden');
       $('fixtureModal').classList.add('hidden');
       $('alertSheet').classList.add('hidden');
+      $('welcomeOverlay')?.classList.add('hidden');
     }
   });
+}
+
+function setupWelcomeOverlay() {
+  const overlay = $('welcomeOverlay');
+  const startBtn = $('welcomeStartBtn');
+  const card = overlay?.querySelector('.welcome-card');
+  if (!overlay || !startBtn) return;
+
+  const params = new URLSearchParams(location.search);
+  if (params.get('skip') === '1' || navigator.webdriver === true) return;
+
+  let alreadySeen = false;
+  try {
+    alreadySeen = localStorage.getItem('krikbuzz_welcome_seen') === '1';
+  } catch {
+    alreadySeen = false;
+  }
+  if (alreadySeen) return;
+
+  let dismissed = false;
+  const onOutsideKey = (e) => {
+    if (e.key === 'Escape' || (card && !card.contains(e.target))) {
+      dismiss();
+    }
+  };
+  const onOverlayTap = (e) => {
+    if (e.target === overlay) dismiss();
+  };
+
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(timer);
+    overlay.classList.add('hidden');
+    overlay.removeEventListener('click', onOverlayTap);
+    document.removeEventListener('keydown', onOutsideKey);
+    try { localStorage.setItem('krikbuzz_welcome_seen', '1'); } catch {}
+  };
+
+  overlay.classList.remove('hidden');
+  startBtn.focus();
+  const timer = setTimeout(dismiss, 8000);
+  startBtn.addEventListener('click', dismiss, { once: true });
+  overlay.addEventListener('click', onOverlayTap);
+  document.addEventListener('keydown', onOutsideKey);
+}
+
+function setupInstallPrompt() {
+  const sheet = $('installSheet');
+  const confirmBtn = $('installConfirmBtn');
+  const dismissBtn = $('installDismissBtn');
+  const guideText = $('installGuideText');
+  if (!sheet || !confirmBtn || !dismissBtn) return;
+
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.navigator.standalone === true;
+  if (isStandalone) return;
+
+  try {
+    const dismissedAt = Number(localStorage.getItem('krikbuzz_install_dismissed_at') || 0);
+    if (dismissedAt && Date.now() - dismissedAt < 7 * 24 * 3600 * 1000) return;
+  } catch {}
+
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const showSheet = () => {
+    if (state.deferredInstallPrompt) {
+      if (guideText) guideText.textContent = 'Install Krikbuzz Live for full-screen match mode, alerts & offline viewing.';
+      confirmBtn.classList.remove('hidden');
+      confirmBtn.textContent = 'Install';
+    } else if (isIos) {
+      if (guideText) guideText.textContent = 'On iPhone Safari: tap Share, then "Add to Home Screen" for alerts & offline mode.';
+      confirmBtn.classList.add('hidden');
+    } else {
+      if (guideText) guideText.textContent = 'Tap your browser menu (⋮) → "Install app" or "Add to Home screen" for alerts & offline mode.';
+      confirmBtn.textContent = 'Got it';
+      confirmBtn.classList.remove('hidden');
+    }
+    sheet.classList.remove('hidden');
+  };
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    state.deferredInstallPrompt = e;
+    showSheet();
+  });
+
+  confirmBtn.addEventListener('click', async () => {
+    if (state.deferredInstallPrompt) {
+      state.deferredInstallPrompt.prompt();
+      await state.deferredInstallPrompt.userChoice.catch(() => {});
+      state.deferredInstallPrompt = null;
+    }
+    sheet.classList.add('hidden');
+  });
+
+  dismissBtn.addEventListener('click', () => {
+    sheet.classList.add('hidden');
+    try { localStorage.setItem('krikbuzz_install_dismissed_at', String(Date.now())); } catch {}
+  });
+
+  // Reliably show install popup on load (non-blocking bottom sheet, skipped on ?skip=1)
+  if (!new URLSearchParams(location.search).get('skip')) {
+    setTimeout(showSheet, 1800);
+  }
 }
 
 function applyDemoSwitch() {
@@ -1344,7 +1895,14 @@ async function boot() {
     $('authHeaderBtn').textContent = saved.user.name || 'Signed in';
     $('refereeToolsSection').classList.toggle('hidden', saved.user.role !== 'admin');
   }
+  try {
+    if (localStorage.getItem('krikbuzz_local_alerts') === '1' && 'Notification' in window && Notification.permission === 'granted') {
+      state.localAlertsEnabled = true;
+    }
+  } catch {}
   setupEvents();
+  setupWelcomeOverlay();
+  setupInstallPrompt();
   await loadInitialMatch();
   connectWebSocket();
   applyDemoSwitch();

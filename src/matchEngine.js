@@ -1,9 +1,13 @@
 const {
+  buildDeliveryFingerprint,
   generateBallCommentary,
   generateBallCommentaryGemini,
   generateInningsSummary,
   generateOverCommentaryGemini,
+  lookupCachedCommentary,
+  modelForFlow,
   renderAiLine,
+  saveCachedCommentary,
 } = require('./ai');
 const { formatBallRow } = require('./ws');
 const {
@@ -328,6 +332,7 @@ function getMatchInsights(db, matchId) {
   const bowling = new Map();
   const oversMap = new Map();
   let totalRuns = 0;
+  let totalExtras = 0;
   let boundaryRuns = 0;
   let boundaryBalls = 0;
   let legalBalls = 0;
@@ -337,6 +342,7 @@ function getMatchInsights(db, matchId) {
 
   for (const b of balls) {
     totalRuns += b.runs;
+    totalExtras += Number(b.extras || 0);
     if (b.is_legal) legalBalls += 1;
     if (b.batsman_runs === 4 || b.batsman_runs === 6) {
       boundaryRuns += b.batsman_runs;
@@ -424,6 +430,7 @@ function getMatchInsights(db, matchId) {
         }
       : null,
     lastWicket,
+    extras: totalExtras,
     boundaryRunPct: totalRuns > 0 ? Number(((boundaryRuns / totalRuns) * 100).toFixed(1)) : 0,
     boundaryBallPct: legalBalls > 0 ? Number(((boundaryBalls / legalBalls) * 100).toFixed(1)) : 0,
     dotBallPct: legalBalls > 0 ? Number(((dotBalls / legalBalls) * 100).toFixed(1)) : 0,
@@ -792,8 +799,39 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
   const formattedMatch = formatMatchRow(updatedMatchRow, db);
 
   if (wsHub && !execOptions.suppressWs) {
-    wsHub.broadcastBall(matchId, { ...ball, match: formattedMatch });
-    wsHub.broadcastEvent(matchId, { type: 'match_update', match: formattedMatch });
+    // M2: Compute compact authoritative liveState ONCE per delivery for all clients
+    let liveState = null;
+    try {
+      const ins = getMatchInsights(db, matchId);
+      if (ins) {
+        liveState = {
+          matchId,
+          cycle: formattedMatch.cycle,
+          innings: ins.innings,
+          seq: ball.seq,
+          battingTeam: ins.battingTeam,
+          battingTeamShort: ins.battingTeamShort,
+          bowlingTeam: ins.bowlingTeam,
+          bowlingTeamShort: ins.bowlingTeamShort,
+          runs: formattedMatch.runs,
+          wickets: formattedMatch.wickets,
+          legalBalls: formattedMatch.legalBalls,
+          overs: formattedMatch.overs,
+          runRate: formattedMatch.runRate,
+          target: formattedMatch.target,
+          requiredRunRate: formattedMatch.requiredRunRate,
+          activeBatters: ins.activeBatters,
+          currentBowler: ins.currentBowler,
+          lastWicket: ins.lastWicket,
+          partnership: ins.partnership,
+          extras: ins.extras ?? 0,
+        };
+      }
+    } catch {
+      liveState = null;
+    }
+    wsHub.broadcastBall(matchId, { ...ball, match: formattedMatch, liveState });
+    wsHub.broadcastEvent(matchId, { type: 'match_update', match: formattedMatch, liveState });
     if (match.innings === 1 && formattedMatch.innings === 2) {
       wsHub.broadcastEvent(matchId, {
         type: 'innings_break',
@@ -1145,7 +1183,6 @@ class SimulatorManager {
   }
 
   prepareScriptOverAi(matchId, activeScript, startIndex) {
-    if (!this.aiCommentaryEnabled()) return;
     const deliveries = activeScript?.script?.deliveries;
     if (!Array.isArray(deliveries) || startIndex >= deliveries.length) return;
     const first = deliveries[startIndex];
@@ -1154,11 +1191,22 @@ class SimulatorManager {
     const key = `${matchId}:${activeScript.cycle}:${targetInnings}:${targetOver}`;
     if (this.scriptOverAi.has(key)) return;
 
+    const model = modelForFlow('commentary_batch', this.aiOptions.model);
     const overItems = [];
     for (let i = startIndex; i < deliveries.length; i++) {
       const d = deliveries[i];
       if ((d.innings || 1) !== targetInnings || (d.over || 1) !== targetOver) break;
-      overItems.push({ index: i, delivery: d, line: null, ball: null, applied: false });
+      const fingerprint = buildDeliveryFingerprint(d, model, 'v2');
+      const cached = lookupCachedCommentary(this.db, fingerprint);
+      overItems.push({
+        index: i,
+        delivery: d,
+        fingerprint,
+        line: cached ? cached.line : null,
+        source: cached ? 'gemini-cache' : null,
+        ball: null,
+        applied: false,
+      });
     }
     if (overItems.length === 0) return;
 
@@ -1174,7 +1222,10 @@ class SimulatorManager {
     }
     this.scriptOverAi.set(key, entry);
 
-    const outcomes = overItems.map((it) => ({
+    const uncachedItems = overItems.filter((it) => !it.line);
+    if (uncachedItems.length === 0 || !this.aiCommentaryEnabled()) return;
+
+    const outcomes = uncachedItems.map((it) => ({
       batsmanRuns: Number(it.delivery.batsmanRuns || 0),
       extras: Number(it.delivery.extras || 0),
       extraType: it.delivery.extraType || null,
@@ -1185,9 +1236,11 @@ class SimulatorManager {
     generateOverCommentaryGemini(outcomes, this.aiOptions)
       .then((lines) => {
         lines.forEach((line, idx) => {
-          const item = entry.items[idx];
+          const item = uncachedItems[idx];
           if (!item || !line) return;
           item.line = line;
+          item.source = 'gemini';
+          saveCachedCommentary(this.db, item.fingerprint, line, 'gemini');
           if (item.ball && !item.applied) {
             this.applyLateLine(matchId, item);
           }
@@ -1243,12 +1296,29 @@ class SimulatorManager {
   }
 
   fetchPlanLines(plan) {
-    generateOverCommentaryGemini(plan.items.map((i) => i.outcome), this.aiOptions)
+    const model = modelForFlow('commentary_batch', this.aiOptions.model);
+    const uncached = [];
+    for (const item of plan.items) {
+      const fp = buildDeliveryFingerprint(item.outcome, model, 'v2');
+      item.fingerprint = fp;
+      const cached = lookupCachedCommentary(this.db, fp);
+      if (cached) {
+        item.line = cached.line;
+        item.source = 'gemini-cache';
+      } else {
+        uncached.push(item);
+      }
+    }
+    if (uncached.length === 0) return;
+
+    generateOverCommentaryGemini(uncached.map((i) => i.outcome), this.aiOptions)
       .then((lines) => {
         lines.forEach((line, idx) => {
-          const item = plan.items[idx];
+          const item = uncached[idx];
           if (!item || !line) return;
           item.line = line;
+          item.source = 'gemini';
+          saveCachedCommentary(this.db, item.fingerprint, line, 'gemini');
           if (item.recorded && !item.applied) this.applyLateLine(plan.matchId, item);
         });
       })
@@ -1259,6 +1329,7 @@ class SimulatorManager {
 
   applyLateLine(matchId, item) {
     const ball = item.ball;
+    const source = item.source || 'gemini';
     const text = renderAiLine(item.line, {
       over: ball.over,
       ballInOver: ball.ballInOver,
@@ -1266,13 +1337,13 @@ class SimulatorManager {
       bowler: ball.bowler,
     });
     try {
-      this.db.prepare("UPDATE balls SET commentary = ?, commentary_source = 'gemini' WHERE id = ?").run(text, ball.id);
+      this.db.prepare('UPDATE balls SET commentary = ?, commentary_source = ? WHERE id = ?').run(text, source, ball.id);
     } catch {
       return;
     }
     item.applied = true;
     if (this.wsHub) {
-      this.wsHub.broadcastEvent(matchId, { type: 'commentary_update', matchId, seq: ball.seq, commentary: text, commentarySource: 'gemini' });
+      this.wsHub.broadcastEvent(matchId, { type: 'commentary_update', matchId, seq: ball.seq, commentary: text, commentarySource: source });
     }
   }
 
@@ -1356,9 +1427,9 @@ class SimulatorManager {
       const delivery = activeScript.script.deliveries[idx];
       activeScript.nextIndex += 1;
 
-      // Look ahead for over-batched AI commentary on current and next over
+      // Look ahead for cached and over-batched AI commentary on current and next over
+      this.prepareScriptOverAi(matchId, activeScript, idx);
       if (this.aiCommentaryEnabled()) {
-        this.prepareScriptOverAi(matchId, activeScript, idx);
         const curInn = delivery.innings || 1;
         const curOver = delivery.over || 1;
         if (delivery.ballInOver >= 3 || (idx % 6 === 3)) {
@@ -1388,6 +1459,7 @@ class SimulatorManager {
           ...delivery,
           commentary: rendered,
           commentaryLines: [rendered, ...restLines],
+          commentarySource: overItem.source || 'gemini',
           aiBatched: true,
         };
         overItem.applied = true;
@@ -1444,7 +1516,10 @@ class SimulatorManager {
     if (item.outcome.isWicket) ballInput.dismissedBatsman = batsman;
     if (plan.ai) {
       ballInput.aiBatched = true;
-      if (item.line) ballInput.aiLine = item.line;
+      if (item.line) {
+        ballInput.aiLine = item.line;
+        ballInput.commentarySource = item.source || 'gemini';
+      }
     }
 
     const result = recordBall(this.db, matchId, ballInput, this.wsHub, this.aiOptions, this.pushManager);

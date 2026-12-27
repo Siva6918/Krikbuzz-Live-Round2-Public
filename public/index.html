@@ -14,7 +14,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Stadium Night Ambient Backdrop (max 3 blur layers on screen) -->
+  <!-- Sky-Blue 3D Stadium Backdrop -->
   <div class="stadium-backdrop" aria-hidden="true">
     <img id="stadiumHeroImg" class="stadium-hero-img" src="/images/stadium-hero.jpg" alt="" width="1600" height="900" decoding="async" />
     <div class="stadium-floodlight-sweep"></div>
@@ -51,6 +51,9 @@
       <button type="button" id="soundToggleBtn" class="icon-btn" aria-label="Toggle sound effects" aria-pressed="false" title="Sound effects">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
       </button>
+      <button type="button" id="voiceToggleBtn" class="icon-btn" aria-label="Toggle voice commentary announcer" aria-pressed="false" title="Voice announcer">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+      </button>
       <button type="button" id="hapticToggleBtn" class="icon-btn" aria-label="Toggle haptics" aria-pressed="true" title="Vibration">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="4" width="10" height="16" rx="2"/><path d="M3 8v8M21 8v8"/></svg>
       </button>
@@ -77,7 +80,7 @@
 
     <!-- TAB 1: LIVE BROADCAST -->
     <section id="tab-live" class="tab-panel active" role="tabpanel" aria-labelledby="nav-live">
-      <!-- Broadcast Scoreboard Card -->
+      <!-- Broadcast Scoreboard Card (Symmetrical Dual-Team VS Layout in Sky-Blue Glass) -->
       <article id="scoreboardCard" class="glass-card scoreboard-card tilt-card">
         <div class="broadcast-top-row">
           <div class="live-pill-group">
@@ -90,89 +93,99 @@
           </div>
         </div>
 
-        <!-- Dual Team Broadcast Strip -->
-        <div id="liveBroadcastTeams" class="broadcast-teams">
-          <div class="team-row team-row-batting">
-            <div class="team-id-wrap">
-              <img id="battingTeamCrest" src="/icons/crests/RST.svg" alt="" class="team-crest" width="36" height="36" />
-              <div>
-                <div id="battingTeamName" class="team-name">Royal Strikers</div>
-                <div id="tossSummaryLine" class="micro-label">35-over League Fixture</div>
+        <!-- Dual Team VS Score Header -->
+        <div id="liveBroadcastTeams" class="vs-scoreboard-row">
+          <div class="vs-team-col vs-team-left">
+            <img id="battingTeamCrest" src="/icons/crests/RST.svg" alt="" class="team-crest vs-crest" width="46" height="46" />
+            <div class="vs-team-info">
+              <div id="battingTeamName" class="vs-team-name">Royal Strikers</div>
+              <div id="liveScore" class="giant-score odometer" aria-live="polite">0 / 0</div>
+              <div id="liveOvers" class="vs-overs-tag">0.0 / 35 Ov</div>
+            </div>
+          </div>
+
+          <div class="vs-emblem" aria-hidden="true">
+            <svg width="44" height="44" viewBox="0 0 64 64" fill="none">
+              <line x1="12" y1="52" x2="52" y2="12" stroke="#0284c7" stroke-width="5" stroke-linecap="round"/>
+              <line x1="52" y1="52" x2="12" y2="12" stroke="#0369a1" stroke-width="5" stroke-linecap="round"/>
+              <circle cx="32" cy="32" r="16" fill="rgba(240,249,255,0.92)" stroke="#0ea5e9" stroke-width="2.5"/>
+              <text x="32" y="37" text-anchor="middle" font-size="14" font-weight="900" fill="#071b33" font-family="system-ui,sans-serif">VS</text>
+            </svg>
+          </div>
+
+          <div class="vs-team-col vs-team-right">
+            <div class="vs-team-info vs-team-info-right">
+              <div id="bowlingTeamName" class="vs-team-name vs-team-opp">Coastal Titans</div>
+              <div id="opponentScoreChip" class="vs-opp-score">BOWLING</div>
+              <div id="opponentOversTag" class="vs-overs-tag"></div>
+            </div>
+            <img id="bowlingTeamCrest" src="/icons/crests/CTI.svg" alt="" class="team-crest vs-crest" width="46" height="46" />
+          </div>
+        </div>
+
+        <!-- Centered Headline / Chase Status -->
+        <div class="vs-status-block">
+          <div id="tossSummaryLine" class="vs-headline">35-over League Fixture</div>
+          <div id="chaseStrip" class="chase-strip hidden">
+            <span id="needText" class="vs-need-headline">Need 0 off 0</span>
+            <div class="pressure-wrap" aria-label="Chase pressure estimate">
+              <div class="pressure-track">
+                <div id="pressureBarFill" class="pressure-fill" style="width: 50%"></div>
               </div>
             </div>
-            <div class="score-readout" aria-live="polite">
-              <span id="liveScore" class="giant-score odometer">0/0</span>
-              <span id="liveOvers" class="overs-tag">0.0 ov</span>
-            </div>
-          </div>
-
-          <div id="opponentTeamRow" class="team-row team-row-bowling">
-            <div class="team-id-wrap">
-              <img id="bowlingTeamCrest" src="/icons/crests/CTI.svg" alt="" class="team-crest team-crest-sm" width="26" height="26" />
-              <span id="bowlingTeamName" class="team-name-sm">Coastal Titans</span>
-            </div>
-            <div class="rate-chips">
-              <span id="liveRr" class="stat-chip">CRR 0.00</span>
-              <span id="opponentScoreChip" class="stat-chip hidden">1st Inn: 0/0</span>
-            </div>
           </div>
         </div>
 
-        <!-- 2nd Innings Chase Strip -->
-        <div id="chaseStrip" class="chase-strip hidden">
-          <div class="chase-text-row">
-            <span id="needText" class="need-pill">Need 0 off 0</span>
-            <span id="rrrText" class="rrr-tag">RRR 0.00 <em class="estimate-tag">estimate</em></span>
-          </div>
-          <div class="pressure-wrap" aria-label="Chase pressure estimate">
-            <div class="pressure-track">
-              <div id="pressureBarFill" class="pressure-fill" style="width: 50%"></div>
-            </div>
-            <span class="micro-label">Pressure (estimate)</span>
-          </div>
+        <!-- 4-Pill Telemetry Row (Authoritative DB Values) -->
+        <div class="stat-pill-row" role="group" aria-label="Match rate statistics">
+          <span id="liveRr" class="stat-pill">CRR: 0.00</span>
+          <span id="rrrText" class="stat-pill hidden">REQ: 0.00</span>
+          <span id="projScoreChip" class="stat-pill">Proj*: 0</span>
+          <span id="extrasChip" class="stat-pill">Extras: 0</span>
         </div>
 
-        <!-- TV Lower-Third: Batters & Bowler with Cricketer Icon -->
-        <div id="liveLowerThird" class="lower-third">
-          <div class="lower-third-col">
-            <div class="micro-label">BATTERS</div>
-            <div id="strikerRow" class="player-stat-row striker-active">
-              <span class="player-name-with-icon">
-                <img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14" />
-                <span id="strikerName">Aarav Kulkarni*</span>
-              </span>
-              <span id="strikerFigs" class="tabular-nums">0 (0) · SR 0.0</span>
-            </div>
-            <div id="nonStrikerRow" class="player-stat-row">
-              <span class="player-name-with-icon">
-                <img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14" />
-                <span id="nonStrikerName">Devansh Rao</span>
-              </span>
-              <span id="nonStrikerFigs" class="tabular-nums">0 (0) · SR 0.0</span>
-            </div>
-          </div>
-          <div class="lower-third-col lower-third-bowler">
-            <div class="micro-label">BOWLER &amp; STAND</div>
-            <div id="bowlerRow" class="player-stat-row">
-              <span class="player-name-with-icon">
-                <img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14" />
-                <span id="bowlerName">Bowler</span>
-              </span>
-              <span id="bowlerFigs" class="tabular-nums">0-0 (0.0)</span>
-            </div>
-            <div class="micro-meta-row">
-              <span id="partnershipText">P'ship: 0 (0)</span>
-              <span id="lastWicketText" class="last-wicket-tag"></span>
-            </div>
-          </div>
-        </div>
-
-        <!-- This Over Ball Dots -->
-        <div class="this-over-row">
-          <span class="micro-label">THIS OVER</span>
-          <div id="overDots" class="over-dots" aria-label="Deliveries in current over"></div>
+        <!-- Over Tile Strip + Glowing Next Ball Badge -->
+        <div class="this-over-row vs-over-bar">
+          <span id="overLabelText" class="vs-over-label">Over 1:</span>
+          <div id="overDots" class="over-dots vs-over-tiles" aria-label="Deliveries in current over"></div>
+          <span id="nextBallBadge" class="next-ball-pill">0.1</span>
         </div>
       </article>
+
+      <!-- Separate Dual-Batter Glass Card -->
+      <section id="liveLowerThird" class="glass-card dual-batter-card" aria-label="Current batters">
+        <div class="dual-batter-grid">
+          <div id="strikerRow" class="batter-slot striker-active">
+            <img src="/icons/cricketer.svg" alt="" class="slot-avatar" width="32" height="32" />
+            <div class="slot-copy">
+              <div id="strikerName" class="slot-name">Striker*</div>
+              <div id="strikerFigs" class="slot-main tabular-nums">0 runs (0b)</div>
+              <div id="strikerSub" class="slot-sub tabular-nums">4s: 0 · 6s: 0 · SR: 0.0</div>
+            </div>
+          </div>
+          <div id="nonStrikerRow" class="batter-slot">
+            <img src="/icons/cricketer.svg" alt="" class="slot-avatar" width="32" height="32" />
+            <div class="slot-copy">
+              <div id="nonStrikerName" class="slot-name">Partner</div>
+              <div id="nonStrikerFigs" class="slot-main tabular-nums">0 runs (0b)</div>
+              <div id="nonStrikerSub" class="slot-sub tabular-nums">4s: 0 · 6s: 0 · SR: 0.0</div>
+            </div>
+          </div>
+        </div>
+        <div class="batter-stand-bar">
+          <span id="partnershipText">P'ship: 0 runs (0b)</span>
+          <span id="lastWicketText" class="last-wicket-tag"></span>
+        </div>
+      </section>
+
+      <!-- Separate Bowler Glass Card -->
+      <section id="bowlerRow" class="glass-card bowler-card" aria-label="Current bowler">
+        <img src="/icons/cricketer.svg" alt="" class="slot-avatar slot-avatar-sm" width="28" height="28" />
+        <div class="slot-copy">
+          <div id="bowlerName" class="slot-name">Bowler</div>
+          <div id="bowlerFigs" class="slot-sub tabular-nums">0.0 - 0 - 0 (Econ: 0.00)</div>
+        </div>
+      </section>
 
       <!-- Cinematic Transition Overlays (UI only, balls continue underneath) -->
       <div id="tossOverlay" class="transition-card glass-card hidden" role="status" aria-live="polite">
@@ -492,16 +505,52 @@
       </div>
       <div class="alert-topics">
         <label><input type="checkbox" name="topic" value="wicket" checked /> Wickets</label>
-        <label><input type="checkbox" name="topic" value="milestone" /> 50 / 100 Milestones</label>
+        <label><input type="checkbox" name="topic" value="boundary" /> Fours &amp; Sixes</label>
+        <label><input type="checkbox" name="topic" value="milestone" checked /> 50 / 100 Milestones</label>
         <label><input type="checkbox" name="topic" value="innings_end" checked /> Innings End</label>
         <label><input type="checkbox" name="topic" value="result" checked /> Match Result</label>
         <label><input type="checkbox" name="topic" value="tight_finish" /> Tight Finish</label>
       </div>
-      <p id="alertStatusMsg" class="status-msg"></p>
+      <div class="audio-prefs-box">
+        <span class="micro-label">LIVE SCORE SOUND &amp; MAPS-STYLE VOICE</span>
+        <div class="audio-prefs-row">
+          <label><input type="checkbox" id="prefSoundCheck" /> Score chimes</label>
+          <label><input type="checkbox" id="prefVoiceCheck" /> Voice announcer</label>
+        </div>
+        <button type="button" id="testVoiceSoundBtn" class="ghost-chip-btn">Test voice &amp; sound</button>
+      </div>
+      <p id="alertStatusMsg" class="status-msg" role="status" aria-live="polite"></p>
       <div class="alert-actions">
-        <button type="button" id="alertEnableBtn" class="primary-btn">Alert me</button>
+        <button type="button" id="alertEnableBtn" class="primary-btn">Allow alerts</button>
         <button type="button" id="alertDisableBtn" class="ghost-chip-btn">Turn off</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Welcome Overlay (shown once per browser, non-blocking, auto-dismisses in 8s) -->
+  <div id="welcomeOverlay" class="welcome-backdrop hidden" role="dialog" aria-modal="false" aria-labelledby="welcomeTitle">
+    <div class="glass-card welcome-card">
+      <div class="welcome-brand">
+        <img src="/icons/logo.svg" alt="Krikbuzz Live logo" width="56" height="56" />
+        <div>
+          <h2 id="welcomeTitle" class="welcome-title">Krikbuzz Live</h2>
+          <p class="welcome-pitch">A live cricket match centre: realtime scores, AI commentary, predictions, fan chat</p>
+        </div>
+      </div>
+      <div class="welcome-actions">
+        <button type="button" id="welcomeStartBtn" class="primary-btn full-width">Start</button>
+      </div>
+      <details class="welcome-eval">
+        <summary>How to evaluate</summary>
+        <ul>
+          <li>Demo match is live now</li>
+          <li>Sign up as a fan from the header</li>
+          <li>Evaluator admin login is in the submission notes</li>
+          <li><a href="/api/health" target="_blank" rel="noopener">Health check (<code>/api/health</code>)</a></li>
+          <li><a href="https://github.com/Siva6918/Krikbuzz-Live-Round2-Public/blob/main/README.md" target="_blank" rel="noopener">README on GitHub</a></li>
+          <li><a href="https://github.com/Siva6918/Krikbuzz-Live-Round2-Public/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener">ARCHITECTURE on GitHub</a></li>
+        </ul>
+      </details>
     </div>
   </div>
 

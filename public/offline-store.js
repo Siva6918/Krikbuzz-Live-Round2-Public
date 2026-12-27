@@ -37,7 +37,7 @@ export async function saveMatchSnapshot(matchId, patch) {
           updatedAt: Date.now(),
         };
         if (Array.isArray(next.balls) && next.balls.length > 60) {
-          next.balls = next.balls.slice(-60);
+          next.balls = next.balls.slice(0, 60);
         }
         store.put(next);
       };
@@ -74,6 +74,34 @@ export async function loadMatchSnapshot(matchId) {
   } catch {
     return null;
   }
+}
+
+export async function saveMatchCycleSnapshot(matchId, cycle, patch) {
+  if (!matchId) return;
+  const cKey = String(cycle || 1);
+  const existing = (await loadMatchSnapshot(matchId)) || { matchId: Number(matchId) };
+  const cycles = { ...(existing.cycles || {}) };
+  cycles[cKey] = {
+    ...(cycles[cKey] || {}),
+    ...patch,
+    cycle: Number(cycle || 1),
+    updatedAt: Date.now(),
+  };
+  // Bound retained cycle snapshots to last 3 cycles to avoid quota bloat
+  const keys = Object.keys(cycles).sort((a, b) => Number(a) - Number(b));
+  while (keys.length > 3) {
+    delete cycles[keys.shift()];
+  }
+  return saveMatchSnapshot(matchId, { ...patch, latestCycle: Number(cycle || 1), cycles });
+}
+
+export async function loadMatchCycleSnapshot(matchId, cycle) {
+  const snap = await loadMatchSnapshot(matchId);
+  if (!snap) return null;
+  if (cycle && snap.cycles && snap.cycles[String(cycle)]) {
+    return snap.cycles[String(cycle)];
+  }
+  return snap;
 }
 
 export async function saveSnapshot(patch) {

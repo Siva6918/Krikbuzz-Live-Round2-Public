@@ -1,4 +1,4 @@
-const CACHE_NAME = 'krikbuzz-shell-v11';
+const CACHE_NAME = 'krikbuzz-shell-v17';
 const APP_SHELL = [
   '/',
   '/index.html',

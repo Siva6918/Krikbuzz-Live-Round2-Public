@@ -38,7 +38,8 @@ node scripts/loadtest.js http://localhost:3000 50 20
   - `GEMINI_API_KEY` (optional) — enables Gemini planner/moderation/batch commentary; deterministic fallback works with no key
   - `GEMINI_MODEL=gemini-flash-latest` and optional per-flow overrides (`GEMINI_MODEL_COMMENTARY`, `GEMINI_MODEL_MODERATION`, `GEMINI_MODEL_ASK`, `GEMINI_MODEL_SUMMARY`)
   - `AI_COMMENTARY_MODE=over`, `AI_HOURLY_QUOTA`, `AI_DAILY_QUOTA`, `AI_COMMENTARY_BATCH_HOURLY_QUOTA`, `AI_COMMENTARY_BATCH_DAILY_QUOTA`
-  - `WS_MAX_REPLAY_BALLS=2000` (optional; caps per-connection WS catch-up before emitting `replay_limited`)
+  - `WS_MAX_REPLAY_BALLS` (optional; default `0` = uncapped high-water `(lastSeq, H]` streaming replay; set a positive integer only to cap catch-up and emit `replay_limited`)
+  - `REDIS_URL` (optional; enables G1 zero-dependency RESP2 Redis Pub/Sub fan-out and single-leader simulator election across multiple instances; supports `REDIS_CHANNEL`, `REDIS_LEADER_KEY`, `REDIS_LEADER_TTL_MS`)
   - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (optional; push is disabled unless VAPID keys are configured)
 
 ### Secure Production Admin Bootstrap
@@ -55,7 +56,7 @@ In `NODE_ENV=production`, no demo passwords are seeded into the database.
 
 - **M1–M7**: Implemented (Auth/Roles, Live Feed & Durable Sequences, Async Bounded WS Replay, Cycle-Scoped Predictions & Leaderboard, Atomic Rate-Limited Chat + Moderation, Planner/Executor Grounded Ask + Over-Batched Commentary, Mobile-First Sky-Blue Glassmorphism UI).
 - **G2 (3-Highlight Innings Summaries)**: Implemented and backfilled after fast-forward.
-- **G1 (Multi-Instance Redis Pub/Sub)**: **Not implemented** (single authoritative Northflank instance with persistent SQLite volume).
+- **G1 (Multi-Instance Redis Pub/Sub)**: Implemented (zero-dependency `node:net`/`node:tls` RESP2 client in `src/redisPubSub.js` with cross-instance fan-out, echo/eventId dedup, per-match isolation, `GET /api/realtime/status`, and Lua-backed single-leader simulator election with automatic failover). Disabled by default until `REDIS_URL` is configured.
 
 ## What Breaks First at 100,000 Fans (and How to Fix It)
 
@@ -68,16 +69,17 @@ In `NODE_ENV=production`, no demo passwords are seeded into the database.
 ## API Contract
 
 - `GET /api/health` → `{ "status": "ok" }`
+- `GET /api/realtime/status` → `{ "enabled", "mode": "local" | "redis-pubsub", "connected", "isLeader", "ws": {...} }`
 - `POST /api/auth/signup` `{ email, password, name }` → `{ "token", "user" }`
 - `POST /api/auth/login` `{ email, password }` → `{ "token", "user" }`
 - `GET /api/matches`
-- `GET /api/matches/:id/balls?since=<seq>` → `{ "balls": [...], "hasMore": boolean, "nextSince": number }` (capped at 3,000 per call, gzip-enabled; also supports `?limit=<n>&before=<seq>`)
+- `GET /api/matches/:id/balls?since=<seq>` → `{ "balls": [...], "hasMore": boolean, "nextSince": number }` (uncapped streaming JSON in 250-row SQL batches with gzip and backpressure for the required contract; optional `?limit=<n>&before=<seq>` for UI pagination)
 - `GET /api/matches/:id/scorecard` → `{ "scorecard": {...} }` (authoritative `battingTeam` / `battingTeamShort`, `extras`, `fallOfWickets`, `partnerships`)
 - `GET /api/matches/:id/insights` → `{ "insights": {...} }` (deterministic, cached 2s)
 - `GET /api/matches/:id/summaries` → `{ "summaries": [...] }` (G2 3-highlight innings summaries)
 - `GET /api/schedule?day=YYYY-MM-DD`, `GET /api/fixtures/:cycle`, `GET /api/league/table`, `GET /api/league/teams`
 - `GET /api/push/public-key`, `POST /api/push/subscribe` (hardened HTTPS allowlist + rate limit), `POST /api/push/unsubscribe`
-- `WS /ws?matchId=<id>&since=<seq>` → JSON messages `{ "type": "ball", "seq": ..., "sentAt": ... }` (async replay capped at 2,000 balls, then `{ "type": "replay_limited", "nextSince", "headSeq" }`)
+- `WS /ws?matchId=<id>&since=<seq>` → JSON messages `{ "type": "ball", "seq": ..., "sentAt": ..., "liveState": {...} }` (uncapped high-water `(lastSeq, H]` async streaming replay in 150-row batches with contiguous pending drain, `TCP_NODELAY`, single-encode shared `Buffer` frames; optional `WS_MAX_REPLAY_BALLS` cap emits `replay_limited`)
 - `POST /api/matches/:id/predictions` `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`)
 - `GET /api/matches/:id/leaderboard`
 - `POST /api/matches/:id/chat` `{ text }` (5 msgs / 10s rate limit, AI moderation `422`)
@@ -88,4 +90,5 @@ In `NODE_ENV=production`, no demo passwords are seeded into the database.
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system components, async WebSocket replay, durable sequences, `replay_limited` trade-off, and scaling plan
 - [AI_USAGE.md](AI_USAGE.md) — runtime AI planner/executor grounding, tuple validation, batch commentary, and quota protection
+- [EVALUATION_EVIDENCE.md](EVALUATION_EVIDENCE.md) — raw test output, 50-client × 20-ball × 3-run latency results, quota math, and honest live-vs-local status
 - [.env.example](.env.example) — all supported environment variables

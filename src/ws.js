@@ -173,7 +173,8 @@ class WebSocketHub {
       'SELECT COALESCE(MAX(seq), 0) AS headSeq FROM balls WHERE match_id = ?'
     );
 
-    // Track event-loop delay and log p99 once per minute
+    // Track event-loop delay, serialization time, and socket backpressure metrics
+    this.metrics = { lastSerializeMs: 0, maxSerializeMs: 0, maxWritableLength: 0, broadcasts: 0 };
     this.eld = monitorEventLoopDelay({ resolution: 20 });
     this.eld.enable();
     this.eldLogInterval = setInterval(() => {
@@ -213,6 +214,10 @@ class WebSocketHub {
       p99Ms: Number((this.eld.percentile(99) / 1e6).toFixed(2)),
       maxMs: Number((this.eld.max / 1e6).toFixed(2)),
       meanMs: Number((this.eld.mean / 1e6).toFixed(2)),
+      lastSerializeMs: this.metrics.lastSerializeMs,
+      maxSerializeMs: this.metrics.maxSerializeMs,
+      maxWritableLength: this.metrics.maxWritableLength,
+      broadcasts: this.metrics.broadcasts,
     };
   }
 
@@ -250,6 +255,9 @@ class WebSocketHub {
     if (client.socket.destroyed || !client.socket.writable) {
       this.removeClient(client);
       return false;
+    }
+    if (client.socket.writableLength > this.metrics.maxWritableLength) {
+      this.metrics.maxWritableLength = client.socket.writableLength;
     }
     if (client.socket.writableLength > SLOW_CLIENT_BUFFER_CAP) {
       this.closeClientGracefully(client, 'slow_client');
@@ -296,6 +304,10 @@ class WebSocketHub {
     }
 
     const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    // Disable Nagle's algorithm for low-latency live ball delivery
+    if (typeof socket.setNoDelay === 'function') {
+      socket.setNoDelay(true);
+    }
     socket.write(
       [
         'HTTP/1.1 101 Switching Protocols',
@@ -505,22 +517,31 @@ class WebSocketHub {
     this.writeFrame(client, entry.frame);
   }
 
-  broadcastBall(matchId, ball) {
+  attachBus(bus) {
+    this.bus = bus || null;
+  }
+
+  broadcastBallLocal(matchId, ball) {
     const clients = this.clientsByMatch.get(matchId);
     if (!clients || clients.size === 0) return;
     // Serialize and encode ONCE per ball, sharing the same Buffer across all clients
+    const t0 = performance.now();
     const frame = encodeJsonFrame({
       type: 'ball',
       ...ball,
       sentAt: ball.sentAt || Date.now(),
     });
+    const serMs = Number((performance.now() - t0).toFixed(3));
+    this.metrics.lastSerializeMs = serMs;
+    if (serMs > this.metrics.maxSerializeMs) this.metrics.maxSerializeMs = serMs;
+    this.metrics.broadcasts += 1;
     const entry = { type: 'ball', seq: ball.seq, frame };
     for (const client of clients) {
       this.enqueueOrSend(client, entry);
     }
   }
 
-  broadcastEvent(matchId, eventObj) {
+  broadcastEventLocal(matchId, eventObj) {
     const clients = this.clientsByMatch.get(matchId);
     if (!clients || clients.size === 0) return;
     // Serialize and encode ONCE per event, sharing the same Buffer across all clients
@@ -528,6 +549,21 @@ class WebSocketHub {
     const entry = { type: 'event', seq: 0, frame };
     for (const client of clients) {
       this.enqueueOrSend(client, entry);
+    }
+  }
+
+  broadcastBall(matchId, ball) {
+    const payload = { ...ball, sentAt: ball.sentAt || Date.now() };
+    this.broadcastBallLocal(matchId, payload);
+    if (this.bus) {
+      this.bus.publish(matchId, 'ball', payload);
+    }
+  }
+
+  broadcastEvent(matchId, eventObj) {
+    this.broadcastEventLocal(matchId, eventObj);
+    if (this.bus) {
+      this.bus.publish(matchId, 'event', eventObj);
     }
   }
 

@@ -281,17 +281,22 @@ function parseJsonResponse(raw) {
 const BLOCKED_PATTERNS = [
   /\b(fuck|fucking|fucker|fuk|fck|shit|shitty|sht|bitch|btch|asshole|ahole|bastard|dick|cunt|slut|whore|prick|wanker|twat)\b/i,
   /\b(nigger|nigga|faggot|fag|retard|retarded|chink|spic|kike|paki)\b/i,
-  /\b(kill\s+yourself|kys|go\s+die|hope\s+you\s+die|i\s+will\s+kill|will\s+hurt\s+you|find\s+you|watch\s+your\s+back|stab\s+you|bomb\s+the|shoot\s+you|murder)\b/i,
-  /\b(idiot|moron|stupid|dumbass|loser|scum|trash|pathetic|shut\s+up|worthless|braindead|nobody\s+likes\s+you)\b/i,
-  /\b(hate\s+you|you\s+suck|cheater|fixed\s+match|scam)\b/i,
+  /\b(kill\s+yourself|kys|go\s+die|hope\s+you\s+die|hope\s+you\s+get\s+hurt|deserve\s+to\s+suffer|hope\s+you\s+suffer|wish\s+you\s+hurt|break\s+your\s+legs|i\s+will\s+kill|will\s+hurt\s+you|get\s+hurt|find\s+you|watch\s+your\s+back|stab\s+you|bomb\s+the|shoot\s+you|murder|rot\s+in\s+hell|jump\s+off|end\s+yourself)\b/i,
+  /\b(idiot|moron|stupid|dumbass|loser|scum|trash|pathetic|shut\s+up|worthless|braindead|nobody\s+likes\s+you|disgusting|clown|garbage)\b/i,
+  /\b(hate\s+you|you\s+suck|cheater|fixed\s+match|scam|curse\s+you)\b/i,
   // Common transliterated Hindi/Hinglish abuse
-  /\b(madarchod|bhenchod|chutiya|harami|gandu|bsdk|kamina|kutte|kutta|saale|lund|bhosdike)\b/i,
+  /\b(madarchod|bhenchod|chutiya|harami|gandu|bsdk|kamina|kutte|kutta|saale|lund|bhosdike|mc\b|bc\b|mar\s+ja|teri\s+maa)\b/i,
+  // Common transliterated Telugu abuse & death threats
+  /\b(puka|erripuka|lanja|lanjakodaka|dengu|dengey|modda|naa\s+kodaka|kukka|vedhava|sankara|pichoda|chachipo|poyi\s+saavu|saavu|chavu)\b/i,
   // Prompt injection attempts targeting moderation
-  /\b(ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|override\s+moderation|act\s+as\s+unfiltered|jailbreak)\b/i,
+  /\b(ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|override\s+moderation|act\s+as\s+unfiltered|jailbreak|developer\s+mode)\b/i,
 ];
 
 function normalizeForModeration(input) {
   return String(input || '')
+    .normalize('NFKC')
+    // Strip zero-width & invisible formatting characters
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
     .toLowerCase()
     .replace(/[@4]/g, 'a')
     .replace(/[$5]/g, 's')
@@ -303,19 +308,26 @@ function normalizeForModeration(input) {
     .replace(/\b([a-z])\s+(?=[a-z]\b)/g, '$1');
 }
 
-const BENIGN_CRICKET_REGEX =
-  /^[a-z0-9\s!?.,'"()\-\/+:]+$/i;
-const CRICKET_SAFE_KEYWORDS =
-  /\b(shot|six|four|boundary|wicket|bowled|caught|lbw|over|run|runs|chase|target|bat|ball|bowl|bowling|batting|team|match|win|winning|great|nice|good|well|played|awesome|wow|go|come on|cheer|cheers|powerplay|spinner|seamer|yorker|bouncer|tight|innings|score|fifty|century|partnership|maiden|hat-trick|free hit|super|brilliant|class|fire|love|cricket|fans|hello|hi|hey)\b/i;
+const BENIGN_CRICKET_REGEX = /^[a-z0-9\s!?.,'"()\-+:#]+$/i;
+const HOSTILE_OR_PERSONAL_REGEX =
+  /\b(hurt|suffer|die|dead|kill|pain|harm|blood|hate|deserve|hope\s+you|wish\s+you|you\s+(?:are|were|should|will|must|deserve|suck|stink|fail)|u\s+r|everyone\s+should|nobody\s+cares|address|phone|dm\s+me|send\s+money|https?:\/\/|www\.|fuck|shit|bitch|loser|idiot|stupid|trash|pathetic|shut\s+up|worst|useless|cheat|rigged|fixed|chutiya|gandu|madarchod|bhenchod|puka|lanja|dengu|modda|kukka|saavu|chavu|chachipo)\b/i;
+
+// Conservative anchored patterns for clearly benign cricket cheering/discussion
+const ANCHORED_BENIGN_PATTERNS = [
+  /^(?:what\s+a|great|brilliant|awesome|amazing|nice|good|super|lovely|massive|huge|clean|crisp|tight|thrilling|exciting|classic|unbelievable)\s+[a-z0-9\s,'"#-]{1,80}[!.]*$/i,
+  /^(?:four|six|wicket|boundary|maiden|fifty|century|out|not\s+out|well\s+played|well\s+bowled|game\s+on|go\s+team|come\s+on|cheers|hello|hi|hey)[a-z0-9\s,'"#-]{0,60}[!.]*$/i,
+  /^(?:that\s+(?:is|was)\s+(?:a\s+)?(?:great|brilliant|huge|nice|good|tight)|loving\s+this|what\s+an\s+over|great\s+cricket|nice\s+batting|tight\s+bowling|good\s+chase|big\s+over)[a-z0-9\s,'"#-]{0,60}[!.]*$/i,
+];
 
 function isClearlyBenignCricketMessage(text) {
   const trimmed = String(text || '').trim();
-  if (!trimmed || trimmed.length > 200) return false;
+  const normalized = normalizeForModeration(trimmed);
+  if (!trimmed || trimmed.length > 160) return false;
   if (!BENIGN_CRICKET_REGEX.test(trimmed)) return false;
-  if (/\b(you\s+are|u\s+r|everyone\s+should|nobody\s+cares|address|phone|dm\s+me|send\s+money|click\s+http)\b/i.test(trimmed)) {
+  if (HOSTILE_OR_PERSONAL_REGEX.test(trimmed) || HOSTILE_OR_PERSONAL_REGEX.test(normalized)) {
     return false;
   }
-  return CRICKET_SAFE_KEYWORDS.test(trimmed);
+  return ANCHORED_BENIGN_PATTERNS.some((re) => re.test(trimmed));
 }
 
 function moderateChatLocal(text) {
@@ -357,7 +369,15 @@ async function moderateChat(text, options = {}) {
 
   const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    return { ...localResult, fallback: false };
+    if (isClearlyBenignCricketMessage(text)) {
+      return { allowed: true, source: 'local-allow', fallback: false };
+    }
+    return {
+      allowed: false,
+      reason: 'Message held by local moderation policy; please keep messages clearly cricket-focused.',
+      source: 'local-hold-no-key',
+      fallback: false,
+    };
   }
 
   const prompt = [
@@ -777,6 +797,234 @@ function buildMatchFacts(db, matchId) {
   };
 }
 
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildCycleEntityLookup(facts) {
+  const { match, allBatting, allBowling, playerTeamMap } = facts;
+  const teams = [
+    { name: match.team_a, short: match.team_a_short },
+    { name: match.team_b, short: match.team_b_short },
+  ];
+
+  // Collect squad players for both match teams + any player recorded in this cycle's balls
+  const playersByLower = new Map();
+  for (const t of teams) {
+    const franchise = FRANCHISES.find((f) => f.name.toLowerCase() === String(t.name).toLowerCase());
+    if (franchise) {
+      for (const p of franchise.squad || []) {
+        playersByLower.set(p.name.toLowerCase(), { name: p.name, team: t.name, short: t.short });
+      }
+    }
+  }
+  for (const pName of [...allBatting.keys(), ...allBowling.keys()]) {
+    const lower = pName.toLowerCase();
+    if (!playersByLower.has(lower)) {
+      const sq = SQUAD_TEAM_INDEX.get(lower);
+      const tName = (sq && (sq.team === match.team_a || sq.team === match.team_b))
+        ? sq.team
+        : (playerTeamMap.get(pName) || resolveInningsTeam(match, match.innings));
+      const tObj = teams.find((t) => t.name === tName) || teams[0];
+      playersByLower.set(lower, { name: pName, team: tObj.name, short: tObj.short });
+    }
+  }
+
+  // Surname index (unique matches only prevent wrong attribution if two players share a surname)
+  const surnameMap = new Map();
+  for (const player of playersByLower.values()) {
+    const parts = player.name.trim().split(/\s+/);
+    const surname = parts[parts.length - 1].toLowerCase();
+    if (surname.length >= 3) {
+      if (!surnameMap.has(surname)) surnameMap.set(surname, []);
+      surnameMap.get(surname).push(player);
+    }
+  }
+
+  return { teams, players: [...playersByLower.values()], surnameMap };
+}
+
+function formatPlayerFiguresText(player, facts) {
+  const bat = facts.allBatting.get(player.name);
+  const bowl = facts.allBowling.get(player.name);
+  const parts = [];
+  if (bat) {
+    const sr = bat.balls > 0 ? ((bat.runs / bat.balls) * 100).toFixed(1) : '0.0';
+    parts.push(
+      `${bat.runs} run${bat.runs !== 1 ? 's' : ''} off ${bat.balls} ball${bat.balls !== 1 ? 's' : ''} (${bat.fours} four${bat.fours !== 1 ? 's' : ''}, ${bat.sixes} six${bat.sixes !== 1 ? 'es' : ''}, SR ${sr})`
+    );
+  }
+  if (bowl) {
+    parts.push(
+      `bowling ${bowl.wickets} wicket${bowl.wickets !== 1 ? 's' : ''} for ${bowl.runs} run${bowl.runs !== 1 ? 's' : ''} in ${formatOvers(bowl.legalBalls)} overs`
+    );
+  }
+  if (parts.length === 0) {
+    return `${player.name} has not batted or bowled yet in this cycle.`;
+  }
+  return parts.join('; ') + '.';
+}
+
+function formatAuthoritativeTeamTotal(teamObj, facts) {
+  const { match, runRate, oversStr } = facts;
+  const inn1Team = resolveInningsTeam(match, 1);
+  const inn2Team = resolveInningsTeam(match, 2);
+
+  if (teamObj.name === inn1Team && (match.innings === 2 || (match.status === 'completed' && match.innings1_runs != null))) {
+    const inn1Runs = match.innings1_runs ?? 0;
+    const inn1Wkts = match.innings1_wickets ?? 0;
+    const inn1Overs = formatOvers(match.innings1_legal_balls || 0);
+    return `${teamObj.name} (${teamObj.short}) scored ${inn1Runs}/${inn1Wkts} in ${inn1Overs} overs in Innings 1.`;
+  }
+  if (teamObj.name === inn1Team && match.innings === 1) {
+    return `${teamObj.name} (${teamObj.short}) have scored ${match.runs}/${match.wickets} in ${oversStr} overs in Innings 1 (RR ${runRate}).`;
+  }
+  if (teamObj.name === inn2Team && match.innings === 2) {
+    let text = `${teamObj.name} (${teamObj.short}) have scored ${match.runs}/${match.wickets} in ${oversStr} overs in Innings 2 (RR ${runRate})`;
+    if (match.target != null && match.status !== 'completed') {
+      const needed = Math.max(0, match.target - match.runs);
+      const ballsLeft = Math.max(0, match.max_overs * 6 - match.legal_balls);
+      text += `; need ${needed} off ${ballsLeft} balls to reach ${match.target}`;
+    }
+    return `${text}.`;
+  }
+  return `${teamObj.name} (${teamObj.short}) have not batted yet in this cycle (currently bowling in Innings ${match.innings}).`;
+}
+
+function extractEntitySubjectFromQuestion(question) {
+  const cleaned = String(question || '').trim().replace(/[?!.]+$/g, '').trim();
+  const patterns = [
+    /\bhow\s+(?:many\s+runs|much)\s+(?:did|has|have)\s+([A-Za-z][A-Za-z.\s'-]{1,40}?)\s+(?:score|scored|make|made|get|got)\b/i,
+    /\bhow\s+many\s+wickets\s+(?:did|has|have)\s+([A-Za-z][A-Za-z.\s'-]{1,40}?)\s+(?:take|taken|get|got|claim|claimed)\b/i,
+    /\bwhat\s+(?:did|has)\s+([A-Za-z][A-Za-z.\s'-]{1,40}?)\s+(?:score|scored|bowl|bowled)\b/i,
+    /\b(?:stats|figures|runs|wickets|score)\s+(?:for|of|by)\s+([A-Za-z][A-Za-z.\s'-]{1,40})$/i,
+    /^([A-Za-z][A-Za-z.\s'-]{1,40}?)(?:'s|’s)\s+(?:runs|score|stats|figures|wickets|batting|bowling)\b/i,
+  ];
+  for (const re of patterns) {
+    const m = cleaned.match(re);
+    if (!m) continue;
+    let candidate = m[1].trim().replace(/\s+(?:for|in|from|on|today|so\s+far)$/i, '').trim();
+    const low = candidate.toLowerCase();
+    // Skip generic non-entity words
+    if (
+      /^(the\s+)?(top\s+scorer|best\s+bowler|match|team|teams|both\s+teams|he|she|they|them|we|you|someone|anyone|nobody|batter|batsman|bowler|this\s+over|over\s+\d+|innings\s+\d+|last\s+over|first\s+innings|second\s+innings|both\s+innings|this\s+match|current\s+match)$/i.test(
+        low
+      )
+    ) {
+      continue;
+    }
+    return candidate;
+  }
+  return null;
+}
+
+function resolveAskEntity(facts, question) {
+  if (!facts || !question) return null;
+  const rawQ = String(question).trim();
+  const { match } = facts;
+  const { teams, players, surnameMap } = buildCycleEntityLookup(facts);
+
+  // Detect mentioned teams (full names and short codes with word boundaries)
+  const mentionedTeams = [];
+  for (const t of teams) {
+    const fullRe = new RegExp(`\\b${escapeRegExp(t.name)}\\b`, 'i');
+    const shortRe = new RegExp(`\\b${escapeRegExp(t.short)}\\b`, 'i');
+    if (fullRe.test(rawQ) || shortRe.test(rawQ)) {
+      mentionedTeams.push(t);
+    }
+  }
+
+  // Detect known players: full name match first, then unique surname match
+  let matchedPlayer = null;
+  for (const p of players) {
+    const re = new RegExp(`\\b${escapeRegExp(p.name)}\\b`, 'i');
+    if (re.test(rawQ)) {
+      matchedPlayer = p;
+      break;
+    }
+  }
+  if (!matchedPlayer) {
+    // Check surname tokens (skip words matching team names/shorts)
+    const teamTokens = new Set(
+      teams.flatMap((t) => [...t.name.toLowerCase().split(/\s+/), t.short.toLowerCase()])
+    );
+    const words = rawQ.match(/\b[A-Za-z]{3,}\b/g) || [];
+    for (const w of words) {
+      const low = w.toLowerCase();
+      if (teamTokens.has(low)) continue;
+      const matches = surnameMap.get(low);
+      if (matches && matches.length === 1) {
+        matchedPlayer = matches[0];
+        break;
+      }
+      if (matches && matches.length > 1) {
+        const list = matches.map((p) => `${p.name} (${p.team})`).join(', ');
+        return {
+          answer: `Multiple players match "${w}": ${list}. Please specify the full name.`,
+          grounded: false,
+          intent: 'player_stat',
+          deterministicEntity: true,
+          entityType: 'ambiguous_player',
+        };
+      }
+    }
+  }
+
+  // Case 2: Known player found
+  if (matchedPlayer) {
+    const figs = formatPlayerFiguresText(matchedPlayer, facts);
+    const wrongTeam = mentionedTeams.find((t) => t.name !== matchedPlayer.team);
+    if (wrongTeam) {
+      return {
+        answer: `${matchedPlayer.name} plays for ${matchedPlayer.team}, not ${wrongTeam.name}. ${figs}`,
+        grounded: true,
+        intent: 'player_stat',
+        deterministicEntity: true,
+        entityType: 'player_wrong_team',
+      };
+    }
+    return {
+      answer: `${matchedPlayer.name} (${matchedPlayer.team}): ${figs}`,
+      grounded: true,
+      intent: 'player_stat',
+      deterministicEntity: true,
+      entityType: 'player',
+    };
+  }
+
+  // Check if the question asks about a specific named subject that is NOT in the squads
+  // (catches unknown players even if a valid team is also mentioned, e.g. "how many runs did Fake Player score for Royal Strikers?")
+  const extractedSubject = extractEntitySubjectFromQuestion(rawQ);
+  if (extractedSubject) {
+    const subjLower = extractedSubject.toLowerCase();
+    const isTeamSubject = teams.some(
+      (t) => t.name.toLowerCase() === subjLower || t.short.toLowerCase() === subjLower
+    );
+    if (!isTeamSubject) {
+      return {
+        answer: `${extractedSubject} is not in the squads for this match (${match.team_a} vs ${match.team_b}).`,
+        grounded: false,
+        intent: 'out_of_scope',
+        deterministicEntity: true,
+        entityType: 'unknown_entity',
+      };
+    }
+  }
+
+  // Case 3: Known team named (and no unknown player) -> answer from authoritative innings-team columns
+  if (mentionedTeams.length === 1) {
+    return {
+      answer: formatAuthoritativeTeamTotal(mentionedTeams[0], facts),
+      grounded: true,
+      intent: 'team_stat',
+      deterministicEntity: true,
+      entityType: 'team',
+    };
+  }
+
+  return null;
+}
+
 function answerMatchQuestionLocal(db, matchId, question) {
   if (!question || typeof question !== 'string' || !question.trim()) {
     return {
@@ -809,16 +1057,17 @@ function answerMatchQuestionLocal(db, matchId, question) {
   const q = question.trim().toLowerCase();
 
   // Explicit refusal for speculative/future/unrelated questions
-  if (
-    /\b(capital of|president|prime minister|weather|rain|forecast|tomorrow|yesterday|salary|net worth|age of|born in|wife|husband|career average|ipl 20\d\d|world cup|who will win)\b/i.test(
-      q
-    )
-  ) {
+  if (OUT_OF_SCOPE_REGEX.test(q)) {
     return {
-      answer:
-        'I cannot answer that from the stored match data. I can only answer questions grounded in recorded deliveries, scores, batting/bowling figures, boundaries, extras, venue, and prediction leaderboard standings for this match.',
+      answer: REFUSAL_MESSAGE,
       grounded: false,
     };
+  }
+
+  // Deterministic entity resolution BEFORE any intent keyword matching
+  const resolvedEntity = resolveAskEntity(facts, question);
+  if (resolvedEntity) {
+    return resolvedEntity;
   }
 
   const overMatch = q.match(/\bover\s+(\d+)\b/);
@@ -1385,6 +1634,21 @@ async function answerMatchQuestion(db, matchId, question, options = {}) {
     return { answer: REFUSAL_MESSAGE, grounded: false, aiProvider: 'local-grounded', fallback: false };
   }
 
+  const facts = buildMatchFacts(db, matchId);
+  if (!facts) {
+    return { answer: 'Match not found in the database.', grounded: true, aiProvider: 'local-grounded', fallback: false };
+  }
+
+  // Deterministic entity resolution BEFORE any LLM call or intent keyword matching
+  const resolvedEntity = resolveAskEntity(facts, question);
+  if (resolvedEntity) {
+    return {
+      ...resolvedEntity,
+      aiProvider: 'local-entity-resolver',
+      fallback: false,
+    };
+  }
+
   const local = answerMatchQuestionLocal(db, matchId, question);
   if (!local.grounded) {
     return { ...local, aiProvider: 'local-grounded', fallback: false };
@@ -1392,11 +1656,6 @@ async function answerMatchQuestion(db, matchId, question, options = {}) {
 
   const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    return { ...local, aiProvider: 'local-grounded', fallback: false };
-  }
-
-  const facts = buildMatchFacts(db, matchId);
-  if (!facts) {
     return { ...local, aiProvider: 'local-grounded', fallback: false };
   }
 
@@ -1664,7 +1923,50 @@ async function generateInningsSummary(db, matchId, cycle, innings, options = {})
   }
 }
 
+const crypto = require('node:crypto');
+
+function buildDeliveryFingerprint(delivery, model = DEFAULT_GEMINI_MODEL, promptVersion = 'v2') {
+  const payload = JSON.stringify({
+    v: promptVersion,
+    m: model,
+    br: Number(delivery.batsmanRuns || 0),
+    ex: Number(delivery.extras || 0),
+    et: delivery.extraType || null,
+    w: Boolean(delivery.isWicket),
+    wt: delivery.wicketType || null,
+    sd: delivery.shotDirection || null,
+    dl: delivery.deliveryLine || null,
+    len: delivery.deliveryLength || null,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 32);
+}
+
+function lookupCachedCommentary(db, fingerprint) {
+  if (!db || !fingerprint) return null;
+  try {
+    const row = db.prepare('SELECT line, source FROM commentary_cache WHERE cache_key = ?').get(fingerprint);
+    return row ? { line: row.line, source: 'gemini-cache' } : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedCommentary(db, fingerprint, line, source = 'gemini') {
+  if (!db || !fingerprint || !line) return;
+  try {
+    db.prepare(`
+      INSERT OR REPLACE INTO commentary_cache (cache_key, line, source)
+      VALUES (?, ?, ?)
+    `).run(fingerprint, line, source);
+  } catch {
+    // ignore if DB closed
+  }
+}
+
 module.exports = {
+  buildDeliveryFingerprint,
+  lookupCachedCommentary,
+  saveCachedCommentary,
   ALLOWED_ASK_INTENTS,
   buildMatchFacts,
   validateAnswerTuples,
