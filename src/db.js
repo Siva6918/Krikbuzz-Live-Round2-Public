@@ -163,6 +163,7 @@ function initDb(dbPath) {
     CREATE TABLE IF NOT EXISTS push_subscriptions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       endpoint TEXT NOT NULL UNIQUE,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
       keys TEXT NOT NULL,
       topics TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -171,6 +172,11 @@ function initDb(dbPath) {
   `);
 
   // Safe migrations for existing persistent SQLite files
+  const pushCols = db.prepare('PRAGMA table_info(push_subscriptions)').all().map((c) => c.name);
+  if (!pushCols.includes('user_id')) {
+    db.exec('ALTER TABLE push_subscriptions ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);');
   const matchCols = db.prepare('PRAGMA table_info(matches)').all().map((c) => c.name);
   if (!matchCols.includes('slug')) {
     db.exec('ALTER TABLE matches ADD COLUMN slug TEXT;');

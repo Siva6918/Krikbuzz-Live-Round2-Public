@@ -22,10 +22,10 @@ function isAllowedPushEndpoint(rawEndpoint) {
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'https:') return false;
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || parsed.hash) return false;
   const host = parsed.hostname.toLowerCase();
   if (ALLOWED_PUSH_HOSTS.includes(host)) return true;
-  if (host.endsWith('.push.apple.com') || host.endsWith('.notify.windows.com') || host.endsWith('.googleapis.com')) {
+  if (host.endsWith('.push.apple.com') || host.endsWith('.notify.windows.com')) {
     return true;
   }
   return false;
@@ -126,7 +126,8 @@ class PushManager {
     return { publicKey: cfg.publicKey || null, enabled: cfg.enabled };
   }
 
-  subscribe(subscription, topics) {
+  subscribe(subscription, topics, userId) {
+    if (!Number.isSafeInteger(userId) || userId < 1) throw Object.assign(new Error('Authentication required'), { statusCode: 401 });
     if (!subscription || typeof subscription.endpoint !== 'string' || subscription.endpoint.length > MAX_SUB_ENDPOINT_LEN) {
       const err = new Error('Valid push subscription endpoint is required');
       err.statusCode = 400;
@@ -143,30 +144,39 @@ class PushManager {
       typeof keys.p256dh !== 'string' ||
       typeof keys.auth !== 'string' ||
       keys.p256dh.length > MAX_KEY_LEN ||
-      keys.auth.length > MAX_KEY_LEN
+      keys.auth.length > MAX_KEY_LEN ||
+      !/^[A-Za-z0-9_-]+$/.test(keys.p256dh) || !/^[A-Za-z0-9_-]+$/.test(keys.auth) ||
+      fromB64url(keys.p256dh).length !== 65 || fromB64url(keys.p256dh)[0] !== 4 ||
+      fromB64url(keys.auth).length !== 16
     ) {
       const err = new Error('Push subscription keys (p256dh, auth) are required');
       err.statusCode = 400;
       throw err;
     }
+    const prior = this.db.prepare('SELECT user_id FROM push_subscriptions WHERE endpoint = ?').get(subscription.endpoint);
+    if (prior?.user_id && prior.user_id !== userId) throw Object.assign(new Error('Push subscription belongs to another account'), { statusCode: 409 });
+    if (!prior?.user_id && this.db.prepare('SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ?').get(userId).count >= 3) {
+      throw Object.assign(new Error('Maximum three active alert devices per account'), { statusCode: 429 });
+    }
     const cleanTopics = sanitizeTopics(topics);
     this.db
       .prepare(`
-        INSERT INTO push_subscriptions (endpoint, keys, topics)
-        VALUES (?, ?, ?)
-        ON CONFLICT(endpoint) DO UPDATE SET keys = excluded.keys, topics = excluded.topics
+        INSERT INTO push_subscriptions (endpoint, user_id, keys, topics)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, keys = excluded.keys, topics = excluded.topics
       `)
-      .run(subscription.endpoint, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), JSON.stringify(cleanTopics));
+      .run(subscription.endpoint, userId, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), JSON.stringify(cleanTopics));
     return { subscribed: true, topics: cleanTopics };
   }
 
-  unsubscribe(endpoint) {
+  unsubscribe(endpoint, userId) {
+    if (!Number.isSafeInteger(userId) || userId < 1) throw Object.assign(new Error('Authentication required'), { statusCode: 401 });
     if (!endpoint || typeof endpoint !== 'string') {
       const err = new Error('endpoint is required');
       err.statusCode = 400;
       throw err;
     }
-    const res = this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint);
+    const res = this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(endpoint, userId);
     return { unsubscribed: res.changes > 0 };
   }
 
@@ -220,13 +230,15 @@ class PushManager {
 
     let subs = [];
     try {
-      subs = this.db.prepare('SELECT endpoint, keys, topics FROM push_subscriptions').all();
+      subs = this.db.prepare('SELECT endpoint, keys, topics FROM push_subscriptions WHERE user_id IS NOT NULL').all();
     } catch {
       return { sent: 0 };
     }
 
     let sent = 0;
     for (const sub of subs) {
+      // Revalidate persisted subscriptions at delivery time, including migrated legacy rows.
+      if (!isAllowedPushEndpoint(sub.endpoint)) continue;
       let subTopics = DEFAULT_TOPICS;
       let keys = {};
       try {
@@ -261,6 +273,7 @@ class PushManager {
         try {
           res = await this.fetchImpl(sub.endpoint, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               TTL: '120',
               'Content-Type': 'application/octet-stream',
