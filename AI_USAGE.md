@@ -1,41 +1,56 @@
 # AI Usage Log & Grounding Disclosure
 
-## Runtime AI Flows (in `src/ai.js`)
-1. **Ball-by-Ball Commentary (`generateBallCommentary` + `enrichBallCommentaryAsync`)**:
-   - Generates a single line of commentary strictly from stored delivery fields (`batsman`, `bowler`, `runs`, `extraType`, `isWicket`, `over`, `ballInOver`).
-   - Runs synchronously with deterministic templates so the live WebSocket feed is never blocked; optional Gemini enrichment runs fire-and-forget and validates that the batsman or bowler appears in the output.
-2. **Fan Chat Moderation (`moderateChat`)**:
-   - Checks per-user rate limit (`5` messages / `10s`) **before** invoking any external moderation call.
-   - Applies deterministic local rules first, then optionally calls Gemini JSON classification (`{"allowed", "reason"}`), returning HTTP `422` on abuse and falling back safely to local rules on timeout/error.
-3. **Ask the Match (`answerMatchQuestion`)**:
-   - Computes exact match facts from SQLite (`matches`, `balls`, `predictions`) scoped to the active `cycle`.
-   - Refuses out-of-scope questions immediately without spending external LLM budget.
-   - When `GEMINI_API_KEY` is configured, sends only the `MATCH_DATA` JSON and validates that all numbers and player names in Gemini's reply exist in `MATCH_DATA`; otherwise falls back to deterministic local answers (`local-grounded-fallback`).
-4. **Innings Summary (`generateInningsSummary` — G2)**:
-   - Generates exactly 3 concise, factual highlights when an innings ends, scoped to `(match_id, cycle, innings)` and stored idempotently in `innings_summaries`.
-   - Validates Gemini highlights against the innings' exact facts; falls back to deterministic highlights on error or validation failure.
+This document clearly separates **Development AI Tools** (used while building, auditing, and documenting Krikbuzz Live) from **Production Runtime AI** (features invoked inside the running application). The developer reviewed, tested, and remains responsible for the final submitted implementation.
 
-## Provider Status
-- **Local / Default**: No external AI key is required; deterministic data-grounded local engines run by default and are disclosed via `GET /api/ai/status` and in the UI.
-- **Quota & Cost Protection**: `AI_HOURLY_QUOTA` (`200`), `AI_DAILY_QUOTA` (`1000`), and per-flow hourly caps (`AI_COMMENTARY_HOURLY_QUOTA=40`, `AI_ASK_HOURLY_QUOTA=80`, `AI_MODERATION_HOURLY_QUOTA=60`, `AI_SUMMARY_HOURLY_QUOTA=20`) ensure commentary never starves Ask, moderation, or summaries.
+## 1. Development AI Assistance (Design-Time Only)
 
-## Over-batched commentary and per-flow models
-- Commentary uses one call per over on a high-quota model (`GEMINI_MODEL_COMMENTARY`), with its own call budget (`AI_COMMENTARY_BATCH_*`). Moderation, Ask and summaries can use other models, each with its own free-tier quota.
-- Guardrails: the prompt carries outcomes only; lines must use `[BATTER]`/`[BOWLER]` tokens, no digits, no unknown names, and must agree with the outcome (a dot ball cannot say "six"). Anything else falls back to the deterministic local line.
+These tools do **not** run inside the live application unless explicitly noted under Section 2.
 
+| Tool | Verified Purpose | Contribution / Artifact | Developer Review / Verification |
+| --- | --- | --- | --- |
+| **Google Gemini** | Also powers optional runtime AI (see Section 2); development usage limited to model/quota checks where configured | Optional runtime adapter target (`GEMINI_API_KEY`); no separate offline code-generation transcript recorded | Verified via mocked provider tests (`test/ai-provider.test.js`, `test/over-commentary.test.js`) and live smoke tests |
+| **Google Antigravity** | Agentic development environment | Implemented, debugged, refactored, and tested backend/frontend code, G1 Redis Pub/Sub, mobile UI, cartoon avatars, and documentation updates | Reviewed git diffs, ran `66/66` automated tests, load tests, and browser viewport checks |
+| **ChatGPT** | Architecture & requirements planning | Requirements breakdown, design discussions, implementation prompts, troubleshooting, and walkthrough preparation | Applied selectively in code; validated against actual source and runtime behavior |
+| **ChatGPT Dot (Thor)** | Independent code & live evaluation | Independent live audit of `c144027`, REST/WS replay checks, 50-client timing evidence, health/deployment checks, debugging advice, and documentation review | Findings incorporated directly into `EVALUATION_EVIDENCE.md` and code fixes (incl. PR #2 `faa7289`) |
+| **Skydive** | Development AI tool | AI-assisted development; specific tasks not recorded | Final codebase verified by developer via automated and live checks |
+| **Claude** | Additional development AI tool | AI-assisted development; specific tasks not recorded | Final codebase verified by developer via automated and live checks |
 
-## League Commentary Bank & AI Guardrails (`league-and-ui`)
+## 2. Production Runtime AI (in `src/ai.js`)
 
-- **Template-First 2–3 Line Commentary (`src/commentary-bank.js`)**: Deterministic seeded templates (8+ variants per event type) generate Cricbuzz-style event, shot/delivery detail, and match-context lines at zero API cost.
-- **Optional Over-Batched Gemini Upgrade**: Reuses `generateOverCommentaryGemini` when `GEMINI_API_KEY` is configured and within free-tier hourly quota; strict validation rejects invented digits, unknown player names, or outcome contradictions and falls back to the commentary bank.
+When `GEMINI_API_KEY` is configured on the server, Krikbuzz Live uses the **Google Gemini REST API** strictly server-side (never exposed to clients) with timeouts, strict validation, per-flow quota budgets, and deterministic fallbacks. When no key is set or quota is exhausted, the app stays fully functional using grounded local fallbacks disclosed via `GET /api/ai/status`.
 
+### A. Ball-by-Ball & Over-Batched Commentary
+- **Functions**: `generateBallCommentary`, `generateOverCommentaryGemini`, `parseOverLines`, `renderAiLine`, `buildDeliveryFingerprint`, `lookupCachedCommentary`, `saveCachedCommentary`.
+- **Flow**:
+  1. Every delivery is scored, stored, and broadcast **immediately** with deterministic grounded text from `src/commentary-bank.js` (`'bank'` / `'deterministic'`) so the live feed is **never** blocked.
+  2. For scripted league overs, `SimulatorManager.prepareScriptOverAi` checks `commentary_cache` using `buildDeliveryFingerprint(delivery, model, 'v2')` (SHA-256 of factual outcome/extras/wicket/shot/line/length + model + prompt version). Exact cache hits reuse the validated line as **`'gemini-cache'`** at zero API cost.
+  3. Uncached deliveries request **one batched Gemini call per over** containing outcomes only (using `[BATTER]` / `[BOWLER]` tokens, no digits, no emojis, no invented facts). Invalid/contradictory lines are rejected; validated lines persist in `commentary_cache`, update `balls.commentary_source = 'gemini'`, and emit `commentary_update`.
+- **Per-ball provenance**: `gemini`, `gemini-cache`, `bank`, `deterministic` — exposed via `GET /api/matches/:id/commentary-stats`.
 
-## Sustainable Commentary Budget & Planner-Only AI (`round2-100-target`)
+### B. Fan Chat Moderation (`moderateChat` / `moderateChatLocal`)
+- **Order of operations**: Atomic sliding-window rate limit (`5` messages / `10s` per user → HTTP `429`) executes **before** any external moderation call.
+- **Normalization & local rules**: Unicode `NFKC`, zero-width character stripping, separator/leetspeak folding, English threats/harassment/slurs, Hindi/Hinglish and Telugu/transliterated abuse patterns, repetitive spam, and prompt-injection checks.
+- **External classification**: Optionally calls Gemini expecting strict JSON `{"allowed": boolean, "reason": string}`. Blocked messages return HTTP `422` and are never saved or broadcast.
+- **Fail-closed fallback limits**: If Gemini is unconfigured, timed out, or fails, only anchored clearly benign cricket phrases auto-pass; ambiguous text is held fail-closed (`local-hold-no-key` / `local-fallback-hold`). Subtle contextual harassment fallback edge cases remain an acknowledged limitation.
 
-- **Ask the Match (Deterministic Entity Resolution + Planner-Only)**: Legacy free-text answer generation is removed from `src/ai.js`. Known players, teams, wrong-team queries (`"<Player> plays for <Team>, not <Other>."`), ambiguous surnames (`Kulkarni`), and unknown players are resolved deterministically before any LLM call. When Gemini is called, it returns **only** JSON `{ "intent", "player", "team" }` from `ALLOWED_ASK_INTENTS`, and every number/team comes strictly from SQLite cycle balls.
-- **Hardened Moderation (M5)**: Whole-message normalization (`NFKC`, zero-width stripping, leetspeak/separator folding) + English, Hindi/Hinglish, and Telugu/transliterated threat/abuse + prompt-injection detection. Even with no `GEMINI_API_KEY` or provider failure, subtle threats (`"Great match, I hope you get hurt"`, `"Good shot, you deserve to suffer"`) are blocked with HTTP `422`, ambiguous text is held fail-closed (`local-hold-no-key` / `local-fallback-hold`), and only anchored benign cricket cheering is auto-allowed.
-- **Persistent Exact-Input Commentary Cache**: `buildDeliveryFingerprint` hashes exact factual delivery fields + model + prompt version (`v2`). `SimulatorManager.prepareScriptOverAi` checks `commentary_cache` before calling Gemini, requests Gemini only for uncached deliveries, persists validated outputs, and tracks honest per-ball provenance (`gemini`, `gemini-cache`, `bank`, `deterministic`) at `GET /api/matches/:id/commentary-stats`.
-- **Honest Free-Tier Budget Math**: At `2.5s` per delivery (`~34,560` balls/day):
-  - Per-ball Gemini calls: `34,560` RPD (impossible on free tier).
-  - Over-based batching (`6–7` balls/call): `~5,000–5,760` RPD (still exceeds a `500 RPD` free-tier cap without paid billing or massive multi-over batching).
-  - With `commentary_cache` keyed by exact delivery outcome/shot/line/length fingerprint, unique templates converge quickly across matches while staying strictly factual and zero-cost. When free-tier daily quota is exhausted, Krikbuzz Live falls back honestly to `src/commentary-bank.js` (`bank`/`deterministic`) and never relabels templates as Gemini. Paid billing is never enabled.
+### C. Ask the Match (`answerMatchQuestion`)
+- **Deterministic entity resolution first**: Resolves cycle squad players (full name, unique surname, ambiguous surname clarification such as `Kulkarni`), teams/short codes, wrong-team queries (`"<Player> plays for <Team>, not <Other>."`), and unknown named subjects **before** any LLM call.
+- **Planner-only JSON**: Legacy free-text Gemini answer generation is **removed**. When Gemini runs, it may return **only** `{ "intent", "player", "team" }` from `ALLOWED_ASK_INTENTS`.
+- **Server-executed facts**: Every stat and team association is computed deterministically via SQLite over **current-cycle balls only** and rendered with fixed templates. Out-of-scope, unrelated, or unsupported questions are refused explicitly.
+
+### D. 3-Highlight Innings Summary (G2 — `generateInningsSummary`)
+- Triggered asynchronously when an innings ends (and backfilled after fast-forward).
+- Computes exactly 3 factual highlights scoped to `(match_id, cycle, innings)` and stored idempotently in `innings_summaries`.
+- Validates Gemini output against innings facts; falls back safely to deterministic highlights on error or mismatch.
+
+## 3. Gemini Environment Variables & Free-Tier Quota Math
+
+Configured privately via environment variables (all blank in [.env.example](.env.example); never commit values):
+- `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-flash-latest`), `AI_TIMEOUT_MS` (default `8000`)
+- Per-flow model overrides: `GEMINI_MODEL_COMMENTARY`, `GEMINI_MODEL_MODERATION`, `GEMINI_MODEL_ASK`, `GEMINI_MODEL_SUMMARY`
+- Commentary mode & batch budget: `AI_COMMENTARY_MODE` (`over` default), `AI_COMMENTARY_BATCH_HOURLY_QUOTA` (`300`), `AI_COMMENTARY_BATCH_DAILY_QUOTA` (`5500`)
+- Global & per-flow protection caps: `AI_HOURLY_QUOTA` (`200`), `AI_DAILY_QUOTA` (`450` recommended under free-tier limit), `AI_COMMENTARY_HOURLY_QUOTA` (`40`), `AI_ASK_HOURLY_QUOTA` (`80`), `AI_MODERATION_HOURLY_QUOTA` (`60`), `AI_SUMMARY_HOURLY_QUOTA` (`20`)
+
+### Honest Free-Tier Capacity Disclosure
+- At `2.5s/ball` (`~34,560` deliveries/day), per-ball generation needs `34,560` calls/day and over-based batching (`6–7` balls/call) needs `~5,000–5,760` calls/day — exceeding typical free-tier daily caps (`~500 RPD`).
+- `commentary_cache` significantly increases genuine AI reuse over time without enabling paid billing, but 100% unique LLM commentary for every delivery is **not** guaranteed on the free tier. Uncovered deliveries transparently remain `'bank'` / `'deterministic'`.
