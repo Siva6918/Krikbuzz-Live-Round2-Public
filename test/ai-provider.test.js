@@ -1,6 +1,7 @@
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('../server');
+const { moderateChat } = require('../src/ai');
 
 describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () => {
   let app;
@@ -69,7 +70,7 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
     const promptText = init?.body ? JSON.parse(init.body).contents?.[0]?.parts?.[0]?.text || '' : '';
 
     if (promptText.includes('fan-chat moderator')) {
-      const isAbusive = promptText.toLowerCase().includes('you are worthless');
+      const isAbusive = promptText.toLowerCase().includes('quit watching forever');
       return {
         ok: true,
         status: 200,
@@ -106,8 +107,9 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
                   parts: [
                     {
                       text: JSON.stringify({
-                        grounded: true,
-                        answer: 'Mocked Gemini grounded answer: Aarav Kulkarni and Devansh Rao are in MATCH_DATA.',
+                        intent: 'team_stat',
+                        player: null,
+                        team: 'Royal Strikers',
                       }),
                     },
                   ],
@@ -182,7 +184,7 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
         'Content-Type': 'application/json',
         Authorization: `Bearer ${fanToken}`,
       },
-      body: JSON.stringify({ text: 'Honestly you are worthless at predictions' }),
+      body: JSON.stringify({ text: 'Honestly you should quit watching forever' }),
     });
     assert.equal(blocked.status, 422);
     const blockedBody = await blocked.json();
@@ -213,9 +215,9 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
     const data = await res.json();
     assert.equal(data.grounded, true);
     assert.equal(data.fallback, false);
-    assert.equal(data.aiProvider, 'gemini+local-grounding');
+    assert.equal(data.aiProvider, 'gemini-planner');
     assert.equal(data.model, 'gemini-flash-latest');
-    assert.match(data.answer, /Mocked Gemini grounded answer/);
+    assert.match(data.answer, /Royal Strikers/);
     assert.ok(capturedRequests[0].url.includes('gemini-flash-latest:generateContent'));
     assert.ok(capturedRequests[0].body.contents[0].parts[0].text.includes('MATCH_DATA:'));
   });
@@ -274,14 +276,27 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
       assert.equal(statusData.lastDiagnostic.fallback, true);
       assert.equal(statusData.lastDiagnostic.reason, expectedReasons[mode]);
 
-      // Chat moderation still allows clean messages on upstream failure
+      // Verify moderation fail-closed behavior directly (avoids exhausting fanToken's 5/10s HTTP chat limit)
+      const heldRes = await moderateChat(`Ambiguous text in ${mode}`, {
+        apiKey: FAKE_KEY,
+        timeoutMs: 100,
+        fetchImpl: async () => {
+          if (mode === 'http-404') return { ok: false, status: 404 };
+          if (mode === 'http-500') return { ok: false, status: 500 };
+          const e = new Error('timeout'); e.name = 'AbortError'; throw e;
+        },
+      });
+      assert.equal(heldRes.allowed, false);
+      assert.equal(heldRes.source, 'local-fallback-hold');
+
+      // Clearly benign cricket cheering is still allowed on upstream failure
       const cleanChat = await fetch(`${baseUrl}/api/matches/1/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${fanToken}`,
         },
-        body: JSON.stringify({ text: `Fallback works in ${mode}` }),
+        body: JSON.stringify({ text: `Great cricket shot in ${mode}!` }),
       });
       assert.equal(cleanChat.status, 201);
     }
@@ -303,8 +318,8 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
                   content: {
                     parts: [
                       { thought: true, text: 'internal reasoning' },
-                      { text: '```json\n{"grounded": true, ' },
-                      { text: '"answer": "Multi-part grounded answer."}\n```' },
+                      { text: '```json\n{"intent": "score", ' },
+                      { text: '"player": null, "team": null}\n```' },
                     ],
                   },
                 },
@@ -325,7 +340,7 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
       const data = await res.json();
       assert.equal(res.status, 200);
       assert.equal(data.fallback, false);
-      assert.equal(data.answer, 'Multi-part grounded answer.');
+      assert.match(data.answer, /Royal Strikers are 9\/0/);
     } finally {
       fencedApp.close();
     }
@@ -403,7 +418,7 @@ describe('Optional Gemini REST Adapter (Mocked Provider & Safe Fallback)', () =>
       const askData = await askRes.json();
       assert.equal(askRes.status, 200);
       assert.equal(askData.fallback, true);
-      assert.equal(askData.fallbackReason, 'factual_validation_failed');
+      assert.equal(askData.fallbackReason, 'invalid_json');
 
       const loginRes = await fetch(`${valUrl}/api/auth/login`, {
         method: 'POST',

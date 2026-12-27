@@ -230,16 +230,25 @@ function renderScoreboard() {
   const latestBall = state.balls[0];
   $('freeHitBadge').classList.toggle('hidden', !(latestBall && (latestBall.isFreeHit || latestBall.is_free_hit)));
 
-  // Lower-third batters & bowler
+  // Lower-third batters & bowler — prefer authoritative server-derived insights (computed from ALL cycle balls)
+  const serverIns = state.insights && Number(state.insights.cycle) === Number(m.cycle || 1) && Number(state.insights.innings) === Number(m.innings || 1)
+    ? state.insights
+    : null;
   const curInningsBalls = state.balls.filter((b) => Number(b.innings || 1) === Number(m.innings || 1)).slice().reverse();
-  const { batters, bowlers, lastWicket } = computeBattingAndBowlingFromBalls(curInningsBalls);
-  const strikerName = latestBall?.batsman || latestBall?.batter || 'Striker';
-  const nonStrikerName = latestBall?.nonStriker || latestBall?.non_striker || 'Partner';
-  const bowlerName = latestBall?.bowler || 'Bowler';
+  const { batters, bowlers, lastWicket: clientLastWicket } = computeBattingAndBowlingFromBalls(curInningsBalls);
+  const strikerName = latestBall?.batsman || latestBall?.batter || serverIns?.activeBatters?.[0]?.name || 'Striker';
+  const nonStrikerName = latestBall?.nonStriker || latestBall?.non_striker || serverIns?.activeBatters?.[1]?.name || 'Partner';
+  const bowlerName = latestBall?.bowler || serverIns?.currentBowler?.name || 'Bowler';
 
-  const stStats = batters.get(strikerName) || { runs: 0, balls: 0 };
-  const nstStats = batters.get(nonStrikerName) || { runs: 0, balls: 0 };
-  const bwStats = bowlers.get(bowlerName) || { runs: 0, balls: 0, wickets: 0 };
+  const srvStriker = serverIns?.activeBatters?.find((p) => p.name === strikerName);
+  const srvNonStriker = serverIns?.activeBatters?.find((p) => p.name === nonStrikerName);
+  const srvBowler = serverIns?.currentBowler?.name === bowlerName ? serverIns.currentBowler : null;
+
+  const stStats = srvStriker || batters.get(strikerName) || { runs: 0, balls: 0 };
+  const nstStats = srvNonStriker || batters.get(nonStrikerName) || { runs: 0, balls: 0 };
+  const bwStats = srvBowler
+    ? { runs: srvBowler.runs, balls: srvBowler.legalBalls || 0, wickets: srvBowler.wickets, overs: srvBowler.overs }
+    : (bowlers.get(bowlerName) || { runs: 0, balls: 0, wickets: 0 });
 
   const stSr = stStats.balls > 0 ? ((stStats.runs / stStats.balls) * 100).toFixed(1) : '0.0';
   const nstSr = nstStats.balls > 0 ? ((nstStats.runs / nstStats.balls) * 100).toFixed(1) : '0.0';
@@ -248,9 +257,13 @@ function renderScoreboard() {
   $('nonStrikerName').textContent = nonStrikerName;
   $('nonStrikerFigs').textContent = `${nstStats.runs} (${nstStats.balls}) · SR ${nstSr}`;
   $('bowlerName').textContent = bowlerName;
-  $('bowlerFigs').textContent = `${bwStats.wickets}-${bwStats.runs} (${Math.floor(bwStats.balls / 6)}.${bwStats.balls % 6})`;
-  $('partnershipText').textContent = `P'ship: ${stStats.runs + nstStats.runs} (${stStats.balls + nstStats.balls})`;
-  $('lastWicketText').textContent = lastWicket ? `Last W: ${lastWicket}` : '';
+  $('bowlerFigs').textContent = `${bwStats.wickets}-${bwStats.runs} (${bwStats.overs || `${Math.floor(bwStats.balls / 6)}.${bwStats.balls % 6}`})`;
+  const pShip = serverIns?.partnership || { runs: stStats.runs + nstStats.runs, balls: stStats.balls + nstStats.balls };
+  $('partnershipText').textContent = `P'ship: ${pShip.runs} (${pShip.balls})`;
+  const lwText = serverIns?.lastWicket
+    ? `${serverIns.lastWicket.batsman} (${serverIns.lastWicket.wicketType} b ${serverIns.lastWicket.bowler}, ${serverIns.lastWicket.over})`
+    : clientLastWicket;
+  $('lastWicketText').textContent = lwText ? `Last W: ${lwText}` : '';
 
   // This-over dots
   const activeOverNum = latestBall ? Number(latestBall.over ?? latestBall.over_num ?? currentOver) : currentOver;
@@ -397,11 +410,30 @@ function triggerCinematicReveal(type, text, subtext) {
   state.cinematicTimer = setTimeout(dismissCinematic, 1150);
 }
 
+function persistContiguousCursor() {
+  try {
+    localStorage.setItem(`krikbuzz_cursor_${state.matchId}`, String(state.lastSeq || 0));
+  } catch {
+    // ignore storage quota/private mode
+  }
+}
+
+function advanceContiguousCursor(seq) {
+  const n = Number(seq || 0);
+  if (!Number.isFinite(n) || n <= 0) return;
+  if (state.lastSeq === 0 || n === state.lastSeq + 1) {
+    state.lastSeq = n;
+    persistContiguousCursor();
+  }
+  // Never advance state.lastSeq across a gap — wait for contiguous replay
+}
+
 function handleIncomingBall(ball, isLive = true) {
   if (!ball || state.balls.some((x) => x.seq === ball.seq)) return;
   state.balls.unshift(ball);
+  state.balls.sort((a, b) => Number(b.seq) - Number(a.seq));
   if (state.balls.length > 180) state.balls.length = 180;
-  state.lastSeq = Math.max(state.lastSeq, Number(ball.seq || 0));
+  advanceContiguousCursor(ball.seq);
   if (!state.oldestSeq || ball.seq < state.oldestSeq) state.oldestSeq = Number(ball.seq);
 
   if (isLive) {
@@ -411,6 +443,12 @@ function handleIncomingBall(ball, isLive = true) {
     if (isW) triggerCinematicReveal('wicket', 'OUT!', `${batter} departs`);
     else if (batRuns === 6) triggerCinematicReveal('six', '6', `${batter} launches a maximum!`);
     else if (batRuns === 4) triggerCinematicReveal('four', '4', `Cracking boundary by ${batter}`);
+    // Refresh authoritative lower-third aggregates on wickets or end of over
+    if (isW || (ball.isLegal !== false && Number(ball.ballInOver) === 6)) {
+      apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/insights`)
+        .then((res) => { state.insights = res.insights || res; renderScoreboard(); })
+        .catch(() => {});
+    }
   }
   renderScoreboard();
   renderBallFeed();
@@ -461,18 +499,18 @@ function updatePredictionLockUi() {
 }
 
 async function pageBallsAfterReplayLimit(nextSince) {
-  let cursor = Number(nextSince || 0);
-  let pages = 0;
-  while (pages < 5) {
-    pages += 1;
+  let cursor = Number(nextSince || state.lastSeq || 0);
+  // M3: No 5-page limit — keep paging until caught up completely
+  while (true) {
     try {
       const res = await apiFetch(`/api/matches/${encodeURIComponent(state.matchId)}/balls?since=${cursor}`);
       const list = res.balls || [];
+      if (list.length === 0) break;
       for (const b of list) {
         if (!state.balls.some((x) => x.seq === b.seq)) {
           state.balls.push(b);
         }
-        state.lastSeq = Math.max(state.lastSeq, Number(b.seq));
+        advanceContiguousCursor(b.seq);
       }
       state.balls.sort((a, b) => Number(b.seq) - Number(a.seq));
       if (state.balls.length > 180) state.balls.length = 180;
@@ -480,6 +518,7 @@ async function pageBallsAfterReplayLimit(nextSince) {
       if (!res.hasMore || !res.nextSince || res.nextSince <= cursor) break;
       cursor = res.nextSince;
     } catch {
+      setConnectivity('reconnecting');
       break;
     }
   }
@@ -971,8 +1010,27 @@ async function disableMatchAlerts() {
 }
 
 function setupEvents() {
-  document.querySelectorAll('.nav-tab').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  const navTabs = Array.from(document.querySelectorAll('.nav-tab'));
+  navTabs.forEach((btn, idx) => {
+    btn.setAttribute('tabindex', btn.classList.contains('active') ? '0' : '-1');
+    btn.addEventListener('click', () => {
+      switchTab(btn.dataset.tab);
+      navTabs.forEach((t) => t.setAttribute('tabindex', t === btn ? '0' : '-1'));
+    });
+    btn.addEventListener('keydown', (e) => {
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % navTabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + navTabs.length) % navTabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = navTabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const target = navTabs[nextIdx];
+        navTabs.forEach((t) => t.setAttribute('tabindex', t === target ? '0' : '-1'));
+        target.focus();
+        switchTab(target.dataset.tab);
+      }
+    });
   });
 
   $('loadOlderBtn').addEventListener('click', async () => {

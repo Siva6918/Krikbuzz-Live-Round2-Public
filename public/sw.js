@@ -1,9 +1,10 @@
-const CACHE_NAME = 'krikbuzz-shell-v10';
+const CACHE_NAME = 'krikbuzz-shell-v11';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/styles.css',
   '/app.js',
+  '/offline-store.js',
   '/manifest.webmanifest',
   '/icons/icon.svg',
   '/icons/logo.svg',

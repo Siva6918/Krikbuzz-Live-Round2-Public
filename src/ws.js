@@ -3,9 +3,11 @@ const { monitorEventLoopDelay } = require('node:perf_hooks');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const REPLAY_BATCH_SIZE = 150;
-const MAX_REPLAY_BALLS = Math.max(100, Number(process.env.WS_MAX_REPLAY_BALLS) || 2000);
-const SLOW_CLIENT_BUFFER_CAP = 8 * 1024 * 1024; // 8 MB
-const MAX_PENDING_QUEUE = 4000;
+const MAX_REPLAY_BALLS = Number(process.env.WS_MAX_REPLAY_BALLS) > 0
+  ? Math.floor(Number(process.env.WS_MAX_REPLAY_BALLS))
+  : Infinity; // Uncapped mandatory contract by default; set WS_MAX_REPLAY_BALLS only to opt in
+const SLOW_CLIENT_BUFFER_CAP = 16 * 1024 * 1024; // 16 MB for >30k replays
+const MAX_PENDING_QUEUE = 20_000;
 
 function encodeFrame(opcode, dataBuffer) {
   const payload = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(String(dataBuffer), 'utf8');
@@ -119,6 +121,7 @@ function formatBallRow(row) {
     commentary: row.commentary,
     commentaryLines: commentaryLines || [row.commentary],
     overSummary: row.over_summary || null,
+    commentarySource: row.commentary_source || 'bank',
     createdAt: row.created_at,
   };
 }
@@ -155,13 +158,16 @@ function yieldEventLoop() {
 class WebSocketHub {
   constructor(db, options = {}) {
     this.db = db;
-    this.maxReplayBalls = Math.max(100, Number(options.maxReplayBalls) || MAX_REPLAY_BALLS);
+    this.maxReplayBalls =
+      options.maxReplayBalls !== undefined && Number(options.maxReplayBalls) > 0
+        ? Math.floor(Number(options.maxReplayBalls))
+        : MAX_REPLAY_BALLS;
     this.replayBatchSize = Math.max(10, Math.min(200, Number(options.replayBatchSize) || REPLAY_BATCH_SIZE));
     this.clientsByMatch = new Map(); // matchId -> Set<client>
 
     // Prepared statements reused across async replay steps
     this.replayStmt = this.db.prepare(
-      'SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+      'SELECT * FROM balls WHERE match_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?'
     );
     this.headSeqStmt = this.db.prepare(
       'SELECT COALESCE(MAX(seq), 0) AS headSeq FROM balls WHERE match_id = ?'
@@ -363,17 +369,27 @@ class WebSocketHub {
     let cursor = sinceSeq;
     let replayedCount = 0;
 
+    // Capture high-water seq H at replay start; stream strictly (sinceSeq, H]
+    let highWater = cursor;
     try {
-      while (!client.socket.destroyed && client.replayGen === gen) {
-        const remainingCap = this.maxReplayBalls - replayedCount;
+      highWater = this.getHeadSeq(client.matchId);
+    } catch {
+      this.removeClient(client);
+      return;
+    }
+
+    try {
+      while (!client.socket.destroyed && client.replayGen === gen && cursor < highWater) {
+        const remainingCap = Number.isFinite(this.maxReplayBalls)
+          ? this.maxReplayBalls - replayedCount
+          : this.replayBatchSize;
         if (remainingCap <= 0) break;
 
         const batchLimit = Math.min(this.replayBatchSize, remainingCap);
         let rows;
         try {
-          rows = this.replayStmt.all(client.matchId, cursor, batchLimit);
+          rows = this.replayStmt.all(client.matchId, cursor, highWater, batchLimit);
         } catch {
-          // DB closed during shutdown
           this.removeClient(client);
           return;
         }
@@ -404,18 +420,12 @@ class WebSocketHub {
 
       if (client.socket.destroyed || client.replayGen !== gen) return;
 
-      // Check if catch-up hit maxReplayBalls while more historical balls remain
-      let headSeq = cursor;
-      try {
-        headSeq = this.getHeadSeq(client.matchId);
-      } catch {
-        // ignore if DB closed
-      }
-      if (replayedCount >= this.maxReplayBalls && cursor < headSeq) {
+      // Only emit replay_limited if an explicit finite WS_MAX_REPLAY_BALLS cap was configured
+      if (Number.isFinite(this.maxReplayBalls) && replayedCount >= this.maxReplayBalls && cursor < highWater) {
         const limitedFrame = encodeJsonFrame({
           type: 'replay_limited',
           nextSince: cursor,
-          headSeq,
+          headSeq: highWater,
           replayed: replayedCount,
         });
         const ok = this.writeFrame(client, limitedFrame);
@@ -425,17 +435,45 @@ class WebSocketHub {
         }
       }
 
-      // Flush ordered pending queue accumulated during replay, skipping any ball <= lastSentSeq
+      // Drain buffered live events in strictly ascending contiguous seq order, skipping duplicates
       while (client.pendingQueue.length > 0 && !client.socket.destroyed && client.replayGen === gen) {
-        const entry = client.pendingQueue.shift();
-        if (entry.type === 'ball') {
-          if (entry.seq <= client.lastSentSeq) continue;
-          client.lastSentSeq = entry.seq;
-        }
-        const ok = this.writeFrame(client, entry.frame);
-        if (!ok && !client.socket.destroyed) {
-          const drained = await waitForDrain(client.socket);
-          if (!drained || client.replayGen !== gen) return;
+        // Sort ball entries by seq while preserving relative order for non-ball events
+        const batch = client.pendingQueue.splice(0, client.pendingQueue.length);
+        const balls = batch.filter((e) => e.type === 'ball').sort((a, b) => a.seq - b.seq);
+        const events = batch.filter((e) => e.type !== 'ball');
+        const ordered = [...balls, ...events];
+
+        for (const entry of ordered) {
+          if (client.socket.destroyed || client.replayGen !== gen) return;
+          if (entry.type === 'ball') {
+            if (entry.seq <= client.lastSentSeq) continue;
+            // Fill any unexpected gap between replay high-water and buffered live ball from SQLite
+            if (Number.isFinite(this.maxReplayBalls) === false && entry.seq > client.lastSentSeq + 1) {
+              let gapRows = [];
+              try {
+                gapRows = this.replayStmt.all(client.matchId, client.lastSentSeq, entry.seq - 1, entry.seq - client.lastSentSeq);
+              } catch {
+                // ignore if DB closed
+              }
+              for (const gRow of gapRows) {
+                const gBall = formatBallRow(gRow);
+                if (gBall.seq <= client.lastSentSeq) continue;
+                const gFrame = encodeJsonFrame({ type: 'ball', ...gBall, sentAt: Date.now() });
+                const gOk = this.writeFrame(client, gFrame);
+                client.lastSentSeq = gBall.seq;
+                if (!gOk && !client.socket.destroyed) {
+                  const drained = await waitForDrain(client.socket);
+                  if (!drained || client.replayGen !== gen) return;
+                }
+              }
+            }
+            client.lastSentSeq = entry.seq;
+          }
+          const ok = this.writeFrame(client, entry.frame);
+          if (!ok && !client.socket.destroyed) {
+            const drained = await waitForDrain(client.socket);
+            if (!drained || client.replayGen !== gen) return;
+          }
         }
       }
 

@@ -474,7 +474,7 @@ function enrichBallCommentaryAsync(db, matchId, ball, wsHub, aiOptions = {}) {
   return generateBallCommentaryGemini(ball, aiOptions)
     .then((enriched) => {
       try {
-        db.prepare('UPDATE balls SET commentary = ? WHERE id = ?').run(enriched, ball.id);
+        db.prepare("UPDATE balls SET commentary = ?, commentary_source = 'gemini' WHERE id = ?").run(enriched, ball.id);
       } catch {
         // DB may already be closed in tests; ignore safely
         return;
@@ -485,6 +485,7 @@ function enrichBallCommentaryAsync(db, matchId, ball, wsHub, aiOptions = {}) {
           matchId,
           seq: ball.seq,
           commentary: enriched,
+          commentarySource: 'gemini',
         });
       }
     })
@@ -640,6 +641,14 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
         dismissedBatsman,
       });
 
+  const commentarySource = ballInput.commentarySource
+    ? String(ballInput.commentarySource)
+    : ballInput.aiLine
+    ? 'gemini'
+    : ballInput.commentary
+    ? 'bank'
+    : 'deterministic';
+
   const commentaryLinesJson = Array.isArray(ballInput.commentaryLines)
     ? JSON.stringify(ballInput.commentaryLines)
     : JSON.stringify([commentary]);
@@ -670,8 +679,8 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
           match_id, cycle, seq, innings, over_num, ball_in_over, batsman, non_striker, bowler, fielder,
           runs, batsman_runs, extras, extra_type, is_legal, is_wicket, wicket_type,
           dismissed_batsman, shot_direction, delivery_line, delivery_length, is_free_hit,
-          commentary, commentary_lines, over_summary
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          commentary, commentary_lines, over_summary, commentary_source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         matchId,
@@ -698,7 +707,8 @@ function recordBall(db, matchId, ballInput, wsHub, aiOptions = {}, pushManager =
         ballInput.isFreeHit ? 1 : 0,
         commentary,
         commentaryLinesJson,
-        ballInput.overSummary || null
+        ballInput.overSummary || null,
+        commentarySource
       );
 
     insertedBallRow = db.prepare('SELECT * FROM balls WHERE id = ?').get(Number(insertRes.lastInsertRowid));
@@ -1256,13 +1266,13 @@ class SimulatorManager {
       bowler: ball.bowler,
     });
     try {
-      this.db.prepare('UPDATE balls SET commentary = ? WHERE id = ?').run(text, ball.id);
+      this.db.prepare("UPDATE balls SET commentary = ?, commentary_source = 'gemini' WHERE id = ?").run(text, ball.id);
     } catch {
       return;
     }
     item.applied = true;
     if (this.wsHub) {
-      this.wsHub.broadcastEvent(matchId, { type: 'commentary_update', matchId, seq: ball.seq, commentary: text });
+      this.wsHub.broadcastEvent(matchId, { type: 'commentary_update', matchId, seq: ball.seq, commentary: text, commentarySource: 'gemini' });
     }
   }
 

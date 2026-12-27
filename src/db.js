@@ -244,7 +244,16 @@ function initDb(dbPath) {
     ['is_free_hit', 'INTEGER NOT NULL DEFAULT 0'],
     ['commentary_lines', 'TEXT'],
     ['over_summary', 'TEXT'],
+    ['commentary_source', "TEXT NOT NULL DEFAULT 'bank'"],
   ];
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS commentary_cache (
+      cache_key TEXT PRIMARY KEY,
+      line TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'gemini',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
   for (const [col, type] of additiveBallCols) {
     if (!ballCols.includes(col)) {
       db.exec(`ALTER TABLE balls ADD COLUMN ${col} ${type};`);

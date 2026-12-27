@@ -28,3 +28,10 @@
 
 - **Template-First 2–3 Line Commentary (`src/commentary-bank.js`)**: Deterministic seeded templates (8+ variants per event type) generate Cricbuzz-style event, shot/delivery detail, and match-context lines at zero API cost.
 - **Optional Over-Batched Gemini Upgrade**: Reuses `generateOverCommentaryGemini` when `GEMINI_API_KEY` is configured and within free-tier hourly quota; strict validation rejects invented digits, unknown player names, or outcome contradictions and falls back to the commentary bank.
+
+
+## Sustainable Commentary Budget & Planner-Only AI (`evaluator-fixes`)
+
+- **Ask the Match (Planner-Only)**: Legacy free-text answer generation was removed from `src/ai.js`. Gemini may return **only** JSON `{ "intent", "player", "team" }` from `ALLOWED_ASK_INTENTS`. Every number and team association is computed deterministically from SQLite cycle balls.
+- **Per-Ball Provenance**: `balls.commentary_source` records `'gemini'`, `'bank'`, or `'deterministic'`, exposed via `GET /api/matches/:id/commentary-stats`.
+- **Honest Free-Tier Budget Math**: At `2.5s` per delivery (`~34,560` balls/day), per-ball generation needs `34,560` calls/day and over-based batching (`6–7` balls/call) needs `~5,000–5,760` calls/day. That exceeds a `500 RPD` free-tier cap (requiring either larger multi-over batches, persistent `commentary_cache` reuse, or honest deterministic bank fallback once daily quota is exhausted). Paid billing is never enabled.

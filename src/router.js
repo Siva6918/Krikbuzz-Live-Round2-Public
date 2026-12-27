@@ -35,6 +35,81 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
+const STREAM_BATCH_SIZE = 250;
+
+function waitStreamDrain(stream) {
+  return new Promise((resolve) => {
+    if (stream.destroyed || !stream.writable) {
+      resolve(false);
+      return;
+    }
+    const done = () => {
+      stream.removeListener('drain', onDrain);
+      stream.removeListener('close', onClose);
+      stream.removeListener('error', onClose);
+    };
+    const onDrain = () => { done(); resolve(true); };
+    const onClose = () => { done(); resolve(false); };
+    stream.once('drain', onDrain);
+    stream.once('close', onClose);
+    stream.once('error', onClose);
+  });
+}
+
+async function streamAllBallsAfter(req, res, db, matchId, since) {
+  const acceptEncoding = req && req.headers ? String(req.headers['accept-encoding'] || '') : '';
+  const useGzip = /\bgzip\b/i.test(acceptEncoding);
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    ...(useGzip ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
+  };
+  res.writeHead(200, headers);
+
+  const out = useGzip ? zlib.createGzip() : res;
+  if (useGzip) out.pipe(res);
+
+  const writeChunk = async (str) => {
+    if (res.destroyed || out.destroyed) return false;
+    const ok = out.write(str);
+    if (!ok) return waitStreamDrain(out);
+    return true;
+  };
+
+  if (!(await writeChunk('{"balls":['))) {
+    if (useGzip) out.end();
+    return;
+  }
+
+  const stmt = db.prepare(
+    'SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+  );
+  let cursor = since;
+  let first = true;
+
+  while (!res.destroyed && !out.destroyed) {
+    const rows = stmt.all(matchId, cursor, STREAM_BATCH_SIZE);
+    if (rows.length === 0) break;
+
+    let buf = '';
+    for (const row of rows) {
+      const ball = formatBallRow(row);
+      buf += (first ? '' : ',') + JSON.stringify(ball);
+      first = false;
+      cursor = ball.seq;
+    }
+    if (!(await writeChunk(buf))) break;
+    if (rows.length < STREAM_BATCH_SIZE) break;
+    await new Promise((r) => setImmediate(r));
+  }
+
+  if (!res.destroyed && !out.destroyed) {
+    out.end(`],"hasMore":false,"nextSince":${cursor}}`);
+  }
+}
+
 const BALLS_MAX_LIMIT = 3000;
 
 function sendJson(res, statusCode, payload, req = null) {
@@ -438,14 +513,38 @@ function createRouter({ db, wsHub, simulator, publicDir, aiOptions = {}, pushMan
             });
           }
 
+          // M2 required contract: stream EVERY ball after since in ascending seq order with backpressure
+          return streamAllBallsAfter(req, res, db, matchId, since);
+        }
+
+        // GET /api/matches/:id/commentary-stats (M6 provenance & coverage metrics)
+        if (method === 'GET' && sub === 'commentary-stats') {
+          const cycle = matchRow.cycle || 1;
           const rows = db
-            .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
-            .all(matchId, since, BALLS_MAX_LIMIT + 1);
-          const hasMore = rows.length > BALLS_MAX_LIMIT;
-          const sliced = hasMore ? rows.slice(0, BALLS_MAX_LIMIT) : rows;
-          const balls = sliced.map(formatBallRow);
-          const nextSince = balls.length > 0 ? balls[balls.length - 1].seq : since;
-          return sendJson(res, 200, { balls, hasMore, nextSince }, req);
+            .prepare(`
+              SELECT COALESCE(commentary_source, 'bank') AS source, COUNT(*) AS cnt
+              FROM balls
+              WHERE match_id = ? AND cycle = ?
+              GROUP BY COALESCE(commentary_source, 'bank')
+            `)
+            .all(matchId, cycle);
+          const counts = {};
+          let total = 0;
+          let external = 0;
+          for (const r of rows) {
+            counts[r.source] = r.cnt;
+            total += r.cnt;
+            if (r.source === 'gemini' || r.source === 'gemini-cache') external += r.cnt;
+          }
+          return sendJson(res, 200, {
+            matchId,
+            cycle,
+            totalBalls: total,
+            externalCount: external,
+            fallbackCount: total - external,
+            coveragePct: total > 0 ? Number(((external / total) * 100).toFixed(1)) : 0,
+            bySource: counts,
+          });
         }
 
         // POST /api/matches/:id/balls (admin only manual ball)

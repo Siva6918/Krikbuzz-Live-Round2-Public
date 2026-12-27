@@ -203,7 +203,7 @@ describe('P0 Fixes Regression Suite', () => {
       assert.equal(inventedPlayerRes.fallback, true);
       assert.equal(inventedPlayerRes.fallbackReason, 'factual_validation_failed');
 
-      // (c) Mock Gemini returning invented run total in text -> rejected by tuple check
+      // (c) Legacy free-text response containing invented run total -> rejected (legacy path removed)
       const inventedRunsRes = await answerMatchQuestion(db, 1, 'Who is the top scorer?', {
         apiKey: 'mock-key',
         fetchImpl: async () => ({
@@ -215,7 +215,7 @@ describe('P0 Fixes Regression Suite', () => {
         }),
       });
       assert.equal(inventedRunsRes.fallback, true);
-      assert.equal(inventedRunsRes.fallbackReason, 'factual_validation_failed');
+      assert.equal(inventedRunsRes.fallbackReason, 'invalid_json');
       assert.doesNotMatch(inventedRunsRes.answer, /500/);
 
       // (d) Unrelated question refused immediately without hitting model

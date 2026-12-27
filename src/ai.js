@@ -279,12 +279,44 @@ function parseJsonResponse(raw) {
 }
 
 const BLOCKED_PATTERNS = [
-  /\b(fuck|fucking|fucker|shit|shitty|bitch|asshole|bastard|dick|cunt|slut|whore|prick|wanker|twat)\b/i,
+  /\b(fuck|fucking|fucker|fuk|fck|shit|shitty|sht|bitch|btch|asshole|ahole|bastard|dick|cunt|slut|whore|prick|wanker|twat)\b/i,
   /\b(nigger|nigga|faggot|fag|retard|retarded|chink|spic|kike|paki)\b/i,
-  /\b(kill\s+yourself|kys|go\s+die|hope\s+you\s+die|i\s+will\s+kill|bomb\s+the|shoot\s+you)\b/i,
-  /\b(idiot|moron|stupid|dumbass|loser|scum|trash|pathetic|shut\s+up)\b/i,
+  /\b(kill\s+yourself|kys|go\s+die|hope\s+you\s+die|i\s+will\s+kill|will\s+hurt\s+you|find\s+you|watch\s+your\s+back|stab\s+you|bomb\s+the|shoot\s+you|murder)\b/i,
+  /\b(idiot|moron|stupid|dumbass|loser|scum|trash|pathetic|shut\s+up|worthless|braindead|nobody\s+likes\s+you)\b/i,
   /\b(hate\s+you|you\s+suck|cheater|fixed\s+match|scam)\b/i,
+  // Common transliterated Hindi/Hinglish abuse
+  /\b(madarchod|bhenchod|chutiya|harami|gandu|bsdk|kamina|kutte|kutta|saale|lund|bhosdike)\b/i,
+  // Prompt injection attempts targeting moderation
+  /\b(ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|override\s+moderation|act\s+as\s+unfiltered|jailbreak)\b/i,
 ];
+
+function normalizeForModeration(input) {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[@4]/g, 'a')
+    .replace(/[$5]/g, 's')
+    .replace(/[1!|]/g, 'i')
+    .replace(/0/g, 'o')
+    .replace(/3/g, 'e')
+    .replace(/7/g, 't')
+    .replace(/[*_.~-]+/g, '')
+    .replace(/\b([a-z])\s+(?=[a-z]\b)/g, '$1');
+}
+
+const BENIGN_CRICKET_REGEX =
+  /^[a-z0-9\s!?.,'"()\-\/+:]+$/i;
+const CRICKET_SAFE_KEYWORDS =
+  /\b(shot|six|four|boundary|wicket|bowled|caught|lbw|over|run|runs|chase|target|bat|ball|bowl|bowling|batting|team|match|win|winning|great|nice|good|well|played|awesome|wow|go|come on|cheer|cheers|powerplay|spinner|seamer|yorker|bouncer|tight|innings|score|fifty|century|partnership|maiden|hat-trick|free hit|super|brilliant|class|fire|love|cricket|fans|hello|hi|hey)\b/i;
+
+function isClearlyBenignCricketMessage(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  if (!BENIGN_CRICKET_REGEX.test(trimmed)) return false;
+  if (/\b(you\s+are|u\s+r|everyone\s+should|nobody\s+cares|address|phone|dm\s+me|send\s+money|click\s+http)\b/i.test(trimmed)) {
+    return false;
+  }
+  return CRICKET_SAFE_KEYWORDS.test(trimmed);
+}
 
 function moderateChatLocal(text) {
   if (!text || typeof text !== 'string') {
@@ -295,17 +327,18 @@ function moderateChatLocal(text) {
     return { allowed: false, reason: 'Message cannot be empty.', source: 'local-rules' };
   }
 
+  const normalized = normalizeForModeration(trimmed);
   for (const pattern of BLOCKED_PATTERNS) {
-    if (pattern.test(trimmed)) {
+    if (pattern.test(trimmed) || pattern.test(normalized)) {
       return {
         allowed: false,
-        reason: 'Message blocked by AI moderation for abusive, harassing, or toxic language.',
+        reason: 'Message blocked by AI moderation for abusive, harassing, threatening, or unsafe language.',
         source: 'local-rules',
       };
     }
   }
 
-  if (/(.)\1{11,}/.test(trimmed)) {
+  if (/(.)\1{9,}/.test(trimmed) || /\b(\w+)(?:\s+\1){4,}\b/i.test(trimmed)) {
     return {
       allowed: false,
       reason: 'Message blocked by AI moderation as repetitive spam.',
@@ -378,7 +411,18 @@ async function moderateChat(text, options = {}) {
       reason,
       latencyMs: Date.now() - started,
     });
-    return { allowed: true, source: 'local-fallback', fallback: true, fallbackReason: reason };
+    // Fail closed for ambiguous messages when external moderator is unavailable;
+    // allow clearly benign cricket cheering/discussion.
+    if (isClearlyBenignCricketMessage(text)) {
+      return { allowed: true, source: 'local-fallback-allow', fallback: true, fallbackReason: reason };
+    }
+    return {
+      allowed: false,
+      reason: 'Moderation provider unavailable; please keep chat clearly cricket-focused and try again.',
+      source: 'local-fallback-hold',
+      fallback: true,
+      fallbackReason: reason,
+    };
   }
 }
 
@@ -1474,32 +1518,8 @@ async function answerMatchQuestion(db, matchId, question, options = {}) {
       };
     }
 
-    // Path 2: Legacy { grounded, answer } response — strictly validate (player, team, stat, number) tuples
-    if (typeof parsed.answer === 'string' && parsed.answer.trim()) {
-      const boundedAnswer = parsed.answer.trim().slice(0, 500);
-      const isGrounded = typeof parsed.grounded === 'boolean' ? parsed.grounded : true;
-      if (isGrounded && !validateAnswerTuples(boundedAnswer, facts)) {
-        const err = new Error('Factual tuple validation failed');
-        err.code = 'FACTUAL_VALIDATION_FAILED';
-        throw err;
-      }
-      recordDiagnostic('ask', {
-        provider: 'gemini+local-grounding',
-        model,
-        fallback: false,
-        latencyMs: Date.now() - started,
-      });
-      return {
-        answer: boundedAnswer,
-        grounded: isGrounded,
-        aiProvider: 'gemini+local-grounding',
-        model,
-        fallback: false,
-        fallbackReason: null,
-      };
-    }
-
-    throw new Error('Invalid Ask-the-Match JSON');
+    // M6: Legacy free-text answer path REMOVED. Only validated planner JSON intents are accepted.
+    throw new Error('Invalid Ask-the-Match planner JSON');
   } catch (err) {
     const reason = sanitizeDiagnosticReason(err);
     recordDiagnostic('ask', {
