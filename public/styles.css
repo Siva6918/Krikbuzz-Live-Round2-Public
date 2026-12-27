@@ -1016,15 +1016,28 @@ html.low-end-device .pulse-dot { animation: none !important; }
   min-width: 0;
 }
 .slot-avatar {
-  width: 32px;
-  height: 32px;
-  padding: 5px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.65);
-  border: 1px solid rgba(255, 255, 255, 0.9);
+  object-fit: cover;
+  object-position: center 20%;
+  background: rgba(224, 242, 254, 0.85);
+  border: 2px solid rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.25);
   flex-shrink: 0;
 }
-.slot-avatar-sm { width: 28px; height: 28px; padding: 4px; }
+.slot-avatar-sm { width: 40px; height: 40px; padding: 0; }
+.cricketer-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: center 20%;
+  border: 1.5px solid rgba(255, 255, 255, 0.9);
+  vertical-align: middle;
+  flex-shrink: 0;
+}
 .slot-copy { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .slot-name {
   font-size: 0.78rem;
@@ -1070,7 +1083,106 @@ html.low-end-device .pulse-dot { animation: none !important; }
   .vs-emblem svg { width: 34px; height: 34px; }
   .vs-scoreboard-row .giant-score { font-size: 1.48rem; }
   .dual-batter-grid { gap: 6px; }
-  .slot-avatar { width: 26px; height: 26px; padding: 4px; }
+  .slot-avatar { width: 36px; height: 36px; padding: 0; }
+  .slot-avatar-sm { width: 34px; height: 34px; }
+}
+
+/* Sky-Blue Harmonized Palette Enhancements (3D Stadium Backdrop Unchanged) */
+.live-pill {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.78), rgba(224, 242, 254, 0.68));
+  border: 1px solid rgba(14, 165, 233, 0.38);
+  color: #be123c;
+  box-shadow: 0 3px 10px rgba(2, 132, 199, 0.12);
+}
+.meta-pill {
+  background: linear-gradient(135deg, rgba(224, 242, 254, 0.85), rgba(186, 230, 253, 0.72));
+  border: 1px solid rgba(2, 132, 199, 0.32);
+  color: #0369a1;
+}
+.meta-pill-gold {
+  background: linear-gradient(135deg, rgba(254, 243, 199, 0.88), rgba(253, 230, 138, 0.74));
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  color: #92400e;
+}
+.scoreboard-card {
+  background: linear-gradient(150deg, rgba(224, 242, 254, 0.62) 0%, rgba(125, 211, 252, 0.36) 58%, rgba(186, 230, 253, 0.46) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.82);
+}
+.vs-scoreboard-row .giant-score {
+  background: linear-gradient(135deg, #071b33 0%, #0369a1 65%, #0284c7 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.vs-team-opp { color: #1e3a8a; }
+.vs-opp-score { color: #1e3a8a; }
+
+#liveRr.stat-pill {
+  background: linear-gradient(135deg, rgba(240, 249, 255, 0.86), rgba(186, 230, 253, 0.72));
+  border-color: rgba(14, 165, 233, 0.45);
+  color: #0369a1;
+}
+#rrrText.stat-pill {
+  background: linear-gradient(135deg, rgba(238, 242, 255, 0.88), rgba(199, 210, 254, 0.72));
+  border-color: rgba(67, 56, 202, 0.38);
+  color: #3730a3;
+}
+#projScoreChip.stat-pill {
+  background: linear-gradient(135deg, rgba(240, 253, 250, 0.88), rgba(153, 246, 228, 0.62));
+  border-color: rgba(13, 148, 136, 0.38);
+  color: #0f766e;
+}
+#extrasChip.stat-pill {
+  background: linear-gradient(135deg, rgba(255, 251, 235, 0.86), rgba(254, 243, 199, 0.68));
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #92400e;
+}
+
+.batter-slot.striker-active {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.56), rgba(186, 230, 253, 0.42));
+  border: 1px solid rgba(14, 165, 233, 0.42);
+  box-shadow: inset 3px 0 0 #0284c7;
+}
+.dual-batter-card {
+  background: linear-gradient(145deg, rgba(224, 242, 254, 0.60) 0%, rgba(165, 243, 252, 0.34) 100%);
+}
+.bowler-card {
+  background: linear-gradient(145deg, rgba(224, 242, 254, 0.60) 0%, rgba(199, 210, 254, 0.34) 100%);
+  border-color: rgba(255, 255, 255, 0.78);
+}
+.ticker-bar {
+  background: linear-gradient(135deg, rgba(224, 242, 254, 0.68), rgba(186, 230, 253, 0.46));
+  border-left: 3px solid #0284c7;
+}
+.ball-card.is-four {
+  background: linear-gradient(145deg, rgba(240, 253, 250, 0.72), rgba(153, 246, 228, 0.42));
+  border-color: rgba(13, 148, 136, 0.48);
+}
+.ball-card.is-six {
+  background: linear-gradient(145deg, rgba(255, 251, 235, 0.76), rgba(253, 230, 138, 0.46));
+  border-color: rgba(217, 119, 6, 0.52);
+}
+.ball-card.is-wicket {
+  background: linear-gradient(145deg, rgba(255, 241, 242, 0.78), rgba(254, 205, 211, 0.48));
+  border-color: rgba(225, 29, 72, 0.48);
+}
+.ball-card.is-four .ball-chip-3d { background: linear-gradient(145deg, #2dd4bf, #0d9488); color: #fff; border-color: rgba(255,255,255,0.65); }
+.ball-card.is-six .ball-chip-3d { background: linear-gradient(145deg, #fbbf24, #d97706); color: #fff; border-color: rgba(255,255,255,0.65); }
+.ball-card.is-wicket .ball-chip-3d { background: linear-gradient(145deg, #fb7185, #e11d48); color: #fff; border-color: rgba(255,255,255,0.65); }
+.pressure-fill {
+  background: linear-gradient(90deg, #0ea5e9 0%, #6366f1 55%, #e11d48 100%);
+}
+.bottom-nav {
+  background: linear-gradient(180deg, rgba(224, 242, 254, 0.80) 0%, rgba(186, 230, 253, 0.88) 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.85);
+}
+.nav-tab.active { color: #0369a1; }
+.nav-tab.active::before { background: linear-gradient(90deg, #0284c7, #0ea5e9, #38bdf8); }
+.install-sheet {
+  background: linear-gradient(145deg, rgba(224, 242, 254, 0.86), rgba(165, 243, 252, 0.72));
+  border: 1px solid rgba(255, 255, 255, 0.9);
 }
 
 .icon-btn[aria-pressed="true"] {

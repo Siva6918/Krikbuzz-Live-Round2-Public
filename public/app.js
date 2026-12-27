@@ -63,6 +63,18 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+const BATTER_AVATARS = ['/images/avatars/batter-sky.jpg', '/images/avatars/batter-gold.jpg'];
+const BOWLER_AVATAR = '/images/avatars/bowler-action.jpg';
+
+function playerAvatar(name, role = 'batter', forceIdx = null) {
+  if (role === 'bowler') return BOWLER_AVATAR;
+  if (forceIdx != null) return BATTER_AVATARS[forceIdx % BATTER_AVATARS.length];
+  let h = 0;
+  const s = String(name || '');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  return BATTER_AVATARS[Math.abs(h) % BATTER_AVATARS.length];
+}
+
 function teamShort(name) {
   if (!name) return 'TBC';
   if (TEAM_SHORT_MAP[name]) return TEAM_SHORT_MAP[name];
@@ -292,9 +304,13 @@ function renderScoreboard() {
   $('strikerName').textContent = `${strikerName}*`;
   $('strikerFigs').textContent = `${stStats.runs} runs (${stStats.balls}b)`;
   if ($('strikerSub')) $('strikerSub').textContent = `4s: ${stStats.fours ?? 0} · 6s: ${stStats.sixes ?? 0} · SR: ${stSr}`;
+  const stAv = playerAvatar(strikerName, 'batter');
+  const nstAv = stAv === BATTER_AVATARS[0] ? BATTER_AVATARS[1] : BATTER_AVATARS[0];
+  if ($('strikerAvatar') && !$('strikerAvatar').src.endsWith(stAv)) $('strikerAvatar').src = stAv;
   $('nonStrikerName').textContent = nonStrikerName;
   $('nonStrikerFigs').textContent = `${nstStats.runs} runs (${nstStats.balls}b)`;
   if ($('nonStrikerSub')) $('nonStrikerSub').textContent = `4s: ${nstStats.fours ?? 0} · 6s: ${nstStats.sixes ?? 0} · SR: ${nstSr}`;
+  if ($('nonStrikerAvatar') && !$('nonStrikerAvatar').src.endsWith(nstAv)) $('nonStrikerAvatar').src = nstAv;
 
   const bwOversText = bwStats.overs || `${Math.floor(bwStats.balls / 6)}.${bwStats.balls % 6}`;
   const bwEcon = bwStats.balls > 0 ? ((bwStats.runs * 6) / bwStats.balls).toFixed(2) : '0.00';
@@ -1119,12 +1135,12 @@ function renderScorecard(sc) {
     const bowlList = inn.bowling || inn.bowlers || [];
     const batRows = batList.map((b) => `
       <tr>
-        <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(b.name)}</span></td>
+        <td><span class="player-name-with-icon"><img src="${playerAvatar(b.name, 'batter')}" alt="" class="cricketer-ico" width="22" height="22" loading="lazy"/>${escapeHtml(b.name)}</span></td>
         <td>${b.runs}</td><td>${b.balls}</td><td>${b.fours}</td><td>${b.sixes}</td><td>${b.strikeRate ?? b.sr ?? 0}</td>
       </tr>`).join('');
     const bowlRows = bowlList.map((bw) => `
       <tr>
-        <td><span class="player-name-with-icon"><img src="/icons/cricketer.svg" alt="" class="cricketer-ico" width="14" height="14"/>${escapeHtml(bw.name)}</span></td>
+        <td><span class="player-name-with-icon"><img src="${playerAvatar(bw.name, 'bowler')}" alt="" class="cricketer-ico" width="22" height="22" loading="lazy"/>${escapeHtml(bw.name)}</span></td>
         <td>${bw.overs}</td><td>${bw.runs}</td><td>${bw.wickets}</td><td>${bw.economy ?? 0}</td>
       </tr>`).join('');
     // Use ONLY authoritative server-supplied team name/short — never guess innings 1 = teamA

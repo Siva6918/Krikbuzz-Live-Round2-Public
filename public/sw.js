@@ -1,4 +1,4 @@
-const CACHE_NAME = 'krikbuzz-shell-v17';
+const CACHE_NAME = 'krikbuzz-shell-v19';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -14,6 +14,9 @@ const APP_SHELL = [
   '/icons/icon-maskable-512.png',
   '/images/stadium-hero.jpg',
   '/images/stadium-1.svg',
+  '/images/avatars/batter-sky.jpg',
+  '/images/avatars/batter-gold.jpg',
+  '/images/avatars/bowler-action.jpg',
 ];
 
 self.addEventListener('install', (event) => {
