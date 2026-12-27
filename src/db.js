@@ -81,8 +81,6 @@ function initDb(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_balls_match_seq ON balls(match_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_seq ON balls(match_id, cycle, seq);
-    CREATE INDEX IF NOT EXISTS idx_balls_match_cycle_over ON balls(match_id, cycle, innings, over_num);
 
     CREATE TABLE IF NOT EXISTS predictions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,7 +99,6 @@ function initDb(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);
-    CREATE INDEX IF NOT EXISTS idx_predictions_match_cycle_over ON predictions(match_id, cycle, innings, over_num);
 
     CREATE TABLE IF NOT EXISTS innings_summaries (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,14 +177,14 @@ function initDb(dbPath) {
       }
       db.exec('DROP TABLE predictions;');
       db.exec('ALTER TABLE predictions_migrated RENAME TO predictions;');
-      db.exec('CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);');
-      db.exec('CREATE INDEX IF NOT EXISTS idx_predictions_match_cycle_over ON predictions(match_id, cycle, innings, over_num);');
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_predictions_match_cycle_over ON predictions(match_id, cycle, innings, over_num);');
 
   seedDatabase(db);
   return db;

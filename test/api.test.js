@@ -784,4 +784,151 @@ describe('Krikbuzz Live API & Realtime Contract', () => {
       for (const c of clients) c.close();
     }
   });
+
+  test('15. Legacy 9a035cc SQLite DB migrates cleanly without ERR_SQLITE_ERROR and passes PRAGMA integrity_check', () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const { DatabaseSync } = require('node:sqlite');
+    const { initDb, hashPassword } = require('../src/db');
+
+    const legacyPath = path.join(os.tmpdir(), `krikbuzz-legacy-9a035cc-${Date.now()}.db`);
+    const freshPath = path.join(os.tmpdir(), `krikbuzz-fresh-${Date.now()}.db`);
+
+    try {
+      // Create an actual legacy DB matching commit 9a035cc (no cycle on balls/predictions)
+      const rawDb = new DatabaseSync(legacyPath);
+      rawDb.exec(`
+        CREATE TABLE users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'fan',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE matches (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          slug TEXT UNIQUE,
+          cycle INTEGER NOT NULL DEFAULT 1,
+          title TEXT NOT NULL,
+          team_a TEXT NOT NULL,
+          team_b TEXT NOT NULL,
+          team_a_short TEXT NOT NULL,
+          team_b_short TEXT NOT NULL,
+          venue TEXT NOT NULL,
+          format TEXT NOT NULL DEFAULT 'T20',
+          max_overs INTEGER NOT NULL DEFAULT 20,
+          status TEXT NOT NULL DEFAULT 'live',
+          innings INTEGER NOT NULL DEFAULT 1,
+          batting_team TEXT NOT NULL,
+          bowling_team TEXT NOT NULL,
+          runs INTEGER NOT NULL DEFAULT 0,
+          wickets INTEGER NOT NULL DEFAULT 0,
+          legal_balls INTEGER NOT NULL DEFAULT 0,
+          current_over INTEGER NOT NULL DEFAULT 1,
+          innings1_runs INTEGER,
+          innings1_wickets INTEGER,
+          innings1_legal_balls INTEGER,
+          target INTEGER,
+          result_text TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE balls (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id INTEGER NOT NULL,
+          seq INTEGER NOT NULL,
+          innings INTEGER NOT NULL,
+          over_num INTEGER NOT NULL,
+          ball_in_over INTEGER NOT NULL,
+          batsman TEXT NOT NULL,
+          bowler TEXT NOT NULL,
+          runs INTEGER NOT NULL,
+          batsman_runs INTEGER NOT NULL,
+          extras INTEGER NOT NULL DEFAULT 0,
+          extra_type TEXT,
+          is_legal INTEGER NOT NULL DEFAULT 1,
+          is_wicket INTEGER NOT NULL DEFAULT 0,
+          wicket_type TEXT,
+          dismissed_batsman TEXT,
+          commentary TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(match_id, seq)
+        );
+        CREATE TABLE predictions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id INTEGER NOT NULL,
+          user_id INTEGER NOT NULL,
+          innings INTEGER NOT NULL,
+          over_num INTEGER NOT NULL,
+          bucket TEXT NOT NULL,
+          points INTEGER,
+          actual_runs INTEGER,
+          actual_bucket TEXT,
+          status TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(match_id, user_id, innings, over_num)
+        );
+      `);
+      rawDb.prepare('INSERT INTO users (email, password_hash, name, role) VALUES (?, ?, ?, ?)').run(
+        'legacy@example.com',
+        hashPassword('password123'),
+        'Legacy Fan',
+        'fan'
+      );
+      rawDb.prepare(`
+        INSERT INTO matches (slug, cycle, title, team_a, team_b, team_a_short, team_b_short, venue, batting_team, bowling_team, runs, legal_balls, current_over)
+        VALUES ('demo', 1, 'Legacy Match', 'Team A', 'Team B', 'TMA', 'TMB', 'Stadium', 'Team A', 'Team B', 4, 1, 1)
+      `).run();
+      rawDb.prepare(`
+        INSERT INTO balls (match_id, seq, innings, over_num, ball_in_over, batsman, bowler, runs, batsman_runs, commentary)
+        VALUES (1, 1, 1, 1, 1, 'V. Kohli', 'J. Bumrah', 4, 4, '0.1: FOUR')
+      `).run();
+      rawDb.prepare(`
+        INSERT INTO predictions (match_id, user_id, innings, over_num, bucket, points, status)
+        VALUES (1, 1, 1, 1, '0-5', 10, 'scored')
+      `).run();
+      rawDb.close();
+
+      // Migrate legacy DB and test repeated startup
+      const migrated1 = initDb(legacyPath);
+      migrated1.close();
+      const migrated2 = initDb(legacyPath);
+
+      const integrity = migrated2.prepare('PRAGMA integrity_check').get();
+      assert.equal(integrity.integrity_check, 'ok');
+      assert.equal(migrated2.prepare('SELECT COUNT(*) AS cnt FROM balls').get().cnt, 1);
+      assert.equal(migrated2.prepare('SELECT COUNT(*) AS cnt FROM predictions').get().cnt, 1);
+      assert.equal(migrated2.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt, 1);
+
+      const legacyIdx = migrated2
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map((r) => r.name);
+      assert.ok(legacyIdx.includes('idx_balls_match_cycle_seq'));
+      assert.ok(legacyIdx.includes('idx_balls_match_cycle_over'));
+      assert.ok(legacyIdx.includes('idx_predictions_match_cycle_over'));
+      migrated2.close();
+
+      // Verify fresh DB creation & repeated startup also have all indexes
+      const fresh1 = initDb(freshPath);
+      fresh1.close();
+      const fresh2 = initDb(freshPath);
+      const freshIdx = fresh2
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map((r) => r.name);
+      assert.ok(freshIdx.includes('idx_balls_match_cycle_seq'));
+      assert.ok(freshIdx.includes('idx_balls_match_cycle_over'));
+      assert.ok(freshIdx.includes('idx_predictions_match_cycle_over'));
+      assert.equal(fresh2.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      fresh2.close();
+    } finally {
+      for (const p of [legacyPath, freshPath]) {
+        fs.rmSync(p, { force: true });
+        fs.rmSync(`${p}-wal`, { force: true });
+        fs.rmSync(`${p}-shm`, { force: true });
+      }
+    }
+  });
 });
